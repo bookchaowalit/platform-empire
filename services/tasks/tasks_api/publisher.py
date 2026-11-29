@@ -16,9 +16,11 @@ uptime Worker when ``MONITOR_URL`` and ``HEARTBEAT_TOKEN`` are set: ``{ok, faile
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import signal
+import sys
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -33,6 +35,12 @@ MAX_BACKOFF_SECONDS = 600
 HEARTBEAT_JOB = "tasks-publisher"
 
 
+def _hb_log(event: dict[str, Any]) -> None:
+    # stderr: stdout carries the run's one JSON summary line. A closed stream must not change the run.
+    with contextlib.suppress(Exception):
+        print(json.dumps(event), file=sys.stderr)
+
+
 def heartbeat(ok: bool, failed: list[str], env: Any = None) -> None:
     import urllib.parse
 
@@ -44,13 +52,11 @@ def heartbeat(ok: bool, failed: list[str], env: Any = None) -> None:
         return
     try:
         if urllib.parse.urlsplit(url).scheme != "https":
-            print(
-                json.dumps(
-                    {
-                        "event": "tasks_publisher.heartbeat",
-                        "refused": "MONITOR_URL must be https",
-                    }
-                )
+            _hb_log(
+                {
+                    "event": "tasks_publisher.heartbeat",
+                    "refused": "MONITOR_URL must be https",
+                }
             )
             return
         response = httpx.post(  # httpx never follows redirects unless asked
@@ -65,20 +71,14 @@ def heartbeat(ok: bool, failed: list[str], env: Any = None) -> None:
         if (
             response.status_code >= 300
         ):  # refused (401 token, 403 edge, 404 job): say so
-            print(
-                json.dumps(
-                    {
-                        "event": "tasks_publisher.heartbeat",
-                        "status": response.status_code,
-                    }
-                )
+            _hb_log(
+                {
+                    "event": "tasks_publisher.heartbeat",
+                    "status": response.status_code,
+                }
             )
     except Exception as exc:  # noqa: BLE001 - a lost heartbeat never changes the run
-        print(
-            json.dumps(
-                {"event": "tasks_publisher.heartbeat", "error": type(exc).__name__}
-            )
-        )
+        _hb_log({"event": "tasks_publisher.heartbeat", "error": type(exc).__name__})
 
 
 @dataclass

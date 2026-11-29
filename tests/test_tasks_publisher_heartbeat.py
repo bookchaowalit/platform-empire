@@ -104,7 +104,7 @@ def test_heartbeat_logs_a_refused_post(
 ) -> None:
     monkeypatch.setattr(httpx, "post", lambda url, **kw: httpx.Response(403))
     publisher.heartbeat(True, [], MONITOR)
-    assert '"status": 403' in capsys.readouterr().out
+    assert '"status": 403' in capsys.readouterr().err
 
 
 def test_db_config_exit_reports_config(monkeypatch: pytest.MonkeyPatch) -> None:
