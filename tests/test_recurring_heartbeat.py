@@ -124,3 +124,15 @@ def test_main_crash_and_exit_report(
     with pytest.raises(SystemExit):
         job.main([])
     assert sent == [(False, ["crash"]), (False, ["config"])]
+
+
+def test_a_failing_log_never_changes_the_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    def broken_print(*a: Any, **kw: Any) -> None:
+        raise OSError("stdout closed")
+
+    monkeypatch.setattr("builtins.print", broken_print)
+    monkeypatch.setattr(
+        urllib.request, "build_opener", lambda *h: Opener([], OSError("down"))
+    )
+    job.heartbeat(True, [], MONITOR)
+    job.heartbeat(True, [], {"MONITOR_URL": "http://m.test", "HEARTBEAT_TOKEN": "hb"})
