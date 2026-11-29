@@ -15,7 +15,9 @@ def test_heartbeat_posts_job_body_token_and_agent(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     calls: list[Any] = []
-    monkeypatch.setattr(httpx, "post", lambda url, **kw: calls.append((url, kw)))
+    monkeypatch.setattr(
+        httpx, "post", lambda url, **kw: calls.append((url, kw)) or httpx.Response(204)
+    )
     publisher.heartbeat(False, ["publish"], MONITOR)
     url, kw = calls[0]
     assert url == "https://monitor.test/heartbeat/tasks-publisher"
@@ -92,3 +94,31 @@ def test_single_run_crash_reports_and_reraises(
     with pytest.raises(RuntimeError, match="db down"):
         publisher.main([])
     assert sent == [(False, ["crash"])]
+
+
+def test_heartbeat_logs_a_refused_post(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(httpx, "post", lambda url, **kw: httpx.Response(403))
+    publisher.heartbeat(True, [], MONITOR)
+    assert '"status": 403' in capsys.readouterr().out
+
+
+def test_db_config_exit_reports_config(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[Any] = []
+    monkeypatch.setattr(
+        publisher, "heartbeat", lambda ok, failed, env=None: calls.append((ok, failed))
+    )
+    import empire_platform.devdb as devdb
+
+    def no_db() -> Any:
+        raise SystemExit("set EMPIRE_DATABASE_URL")
+
+    monkeypatch.setattr(devdb, "default_cluster", no_db)
+    with pytest.raises(SystemExit):
+        publisher.main([])
+    with pytest.raises(SystemExit):
+        publisher.main(
+            ["--loop", "5"]
+        )  # the loop service is not the cron: no heartbeat
+    assert calls == [(False, ["config"])]

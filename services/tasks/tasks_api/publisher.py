@@ -53,7 +53,7 @@ def heartbeat(ok: bool, failed: list[str], env: Any = None) -> None:
                 )
             )
             return
-        httpx.post(  # httpx never follows redirects unless asked
+        response = httpx.post(  # httpx never follows redirects unless asked
             f"{url.rstrip('/')}/heartbeat/{HEARTBEAT_JOB}",
             json={"ok": ok, "failed": failed},
             headers={
@@ -62,6 +62,17 @@ def heartbeat(ok: bool, failed: list[str], env: Any = None) -> None:
             },
             timeout=15,
         )
+        if (
+            response.status_code >= 300
+        ):  # refused (401 token, 403 edge, 404 job): say so
+            print(
+                json.dumps(
+                    {
+                        "event": "tasks_publisher.heartbeat",
+                        "status": response.status_code,
+                    }
+                )
+            )
     except Exception as exc:  # noqa: BLE001 - a lost heartbeat never changes the run
         print(
             json.dumps(
@@ -180,8 +191,17 @@ def main(argv: list[str] | None = None) -> int:
         help="repeat forever, sleeping SECONDS between batches",
     )
     args = parser.parse_args(argv)
-    cluster = default_cluster()
-    consumer = GraphConsumer(lambda: cluster.connect("graph_api"))
+    try:
+        cluster = default_cluster()
+        consumer = GraphConsumer(lambda: cluster.connect("graph_api"))
+    except SystemExit as exc:  # a missing or bad DB setting stops the cron here
+        if args.loop is None and exc.code not in (None, 0):
+            heartbeat(False, ["config"])
+        raise
+    except Exception:
+        if args.loop is None:
+            heartbeat(False, ["crash"])
+        raise
 
     def step() -> PublishReport:
         return publish(
@@ -191,6 +211,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.loop is None:
         try:
             report = step()
+        except SystemExit as exc:
+            if exc.code not in (None, 0):
+                heartbeat(False, ["config"])
+            raise
         except Exception:
             heartbeat(False, ["crash"])
             raise
