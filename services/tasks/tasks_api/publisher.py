@@ -7,6 +7,10 @@ publisher stops between delivering and marking, the event is delivered again,
 so every consumer must be idempotent on the event ID.
 
     empire-publish [--batch N] [--loop SECONDS]
+
+A single run (the Railway cron ``tasks-publisher``) reports heartbeat ``tasks-publisher`` to the
+uptime Worker when ``MONITOR_URL`` and ``HEARTBEAT_TOKEN`` are set: ``{ok, failed}`` with
+``publish`` or ``crash``. https only, no redirects, never changes the exit code.
 """
 
 from __future__ import annotations
@@ -26,6 +30,44 @@ from psycopg.rows import dict_row
 from empire_platform._sentry import capture
 
 MAX_BACKOFF_SECONDS = 600
+HEARTBEAT_JOB = "tasks-publisher"
+
+
+def heartbeat(ok: bool, failed: list[str], env: Any = None) -> None:
+    import urllib.parse
+
+    import httpx
+
+    env = os.environ if env is None else env
+    url, token = env.get("MONITOR_URL"), env.get("HEARTBEAT_TOKEN")
+    if not url or not token:
+        return
+    try:
+        if urllib.parse.urlsplit(url).scheme != "https":
+            print(
+                json.dumps(
+                    {
+                        "event": "tasks_publisher.heartbeat",
+                        "refused": "MONITOR_URL must be https",
+                    }
+                )
+            )
+            return
+        httpx.post(  # httpx never follows redirects unless asked
+            f"{url.rstrip('/')}/heartbeat/{HEARTBEAT_JOB}",
+            json={"ok": ok, "failed": failed},
+            headers={
+                "Authorization": f"Bearer {token}",
+                "User-Agent": "empire-tasks-publisher",
+            },
+            timeout=15,
+        )
+    except Exception as exc:  # noqa: BLE001 - a lost heartbeat never changes the run
+        print(
+            json.dumps(
+                {"event": "tasks_publisher.heartbeat", "error": type(exc).__name__}
+            )
+        )
 
 
 @dataclass
@@ -147,7 +189,12 @@ def main(argv: list[str] | None = None) -> int:
         )
 
     if args.loop is None:
-        report = step()
+        try:
+            report = step()
+        except Exception:
+            heartbeat(False, ["crash"])
+            raise
+        heartbeat(not report.failed, ["publish"] if report.failed else [])
         print(
             json.dumps(
                 {
