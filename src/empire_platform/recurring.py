@@ -271,19 +271,6 @@ def run(http: Http, until: date, *, dry_run: bool) -> dict[str, int]:
 HEARTBEAT_JOB = "recurring-gen"  # the Railway service name
 
 
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(  # a 3xx must never carry the token elsewhere
-        self,
-        req: urllib.request.Request,
-        fp: Any,
-        code: int,
-        msg: str,
-        headers: Any,
-        newurl: str,
-    ) -> urllib.request.Request | None:
-        return None
-
-
 def heartbeat(ok: bool, failed: list[str], env: Any = None) -> None:
     """Report this run to the uptime Worker (MONITOR_URL + HEARTBEAT_TOKEN); never raises."""
     env = os.environ if env is None else env

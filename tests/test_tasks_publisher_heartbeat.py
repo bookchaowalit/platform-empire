@@ -15,9 +15,12 @@ def test_heartbeat_posts_job_body_token_and_agent(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     calls: list[Any] = []
-    monkeypatch.setattr(
-        httpx, "post", lambda url, **kw: calls.append((url, kw)) or httpx.Response(204)
-    )
+
+    def fake_post(url: str, **kw: Any) -> httpx.Response:
+        calls.append((url, kw))
+        return httpx.Response(204)
+
+    monkeypatch.setattr(httpx, "post", fake_post)
     publisher.heartbeat(False, ["publish"], MONITOR)
     url, kw = calls[0]
     assert url == "https://monitor.test/heartbeat/tasks-publisher"
