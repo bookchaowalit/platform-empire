@@ -273,10 +273,9 @@ HEARTBEAT_JOB = "recurring-gen"  # the Railway service name
 
 
 def _hb_log(event: dict[str, str]) -> None:
-    with contextlib.suppress(
-        Exception
-    ):  # a closed stdout must not change the run either
-        print(json.dumps(event))
+    # stderr: stdout carries the run's one JSON summary line. A closed stream must not change the run.
+    with contextlib.suppress(Exception):
+        print(json.dumps(event), file=sys.stderr)
 
 
 def heartbeat(ok: bool, failed: list[str], env: Any = None) -> None:
