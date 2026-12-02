@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-import shutil
 import tempfile
 import uuid
 from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -16,21 +16,26 @@ import pytest
 from empire_platform.devdb import Cluster, bootstrap, migrate
 
 
+@contextmanager
+def local_test_cluster() -> Iterator[Cluster]:
+    # A short path keeps the private socket within PostgreSQL's path limit.
+    with tempfile.TemporaryDirectory(prefix="ep-") as directory:
+        root = Path(directory)
+        cluster = Cluster(root / "data", root / "sock")
+        cluster.init()
+        try:
+            cluster.start()
+            yield cluster
+        finally:
+            cluster.stop()
+
+
 @pytest.fixture(scope="session")
 def cluster() -> Iterator[Cluster]:
-    root = Path(
-        tempfile.mkdtemp(prefix="ep-")
-    )  # short path keeps the socket under 107 chars
-    cluster = Cluster(root / "data", root / "sock")
-    cluster.init()
-    cluster.start()
-    try:
+    with local_test_cluster() as cluster:
         bootstrap(cluster)
         migrate(cluster)
         yield cluster
-    finally:
-        cluster.stop()
-        shutil.rmtree(root, ignore_errors=True)
 
 
 @pytest.fixture
