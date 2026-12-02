@@ -129,6 +129,66 @@ def superuser(cluster, query, params=()):
         return conn.execute(query, params).fetchall()
 
 
+def test_grouped_stats_use_one_snapshot_with_concurrent_write(
+    client, cluster, keys, token
+):
+    with cluster.connect("platform_api") as conn:
+        workspace = create_workspace(
+            conn, f"stats-{uuid.uuid4().hex[:8]}", list(TASKS_OWNER)
+        )
+    owner = token(workspace.owner, workspace.id)
+    project = "stats-snapshot"
+    create(client, owner, title="First task", project=project)
+    aggregates = []
+
+    class InterleavedConnection(psycopg.Connection):
+        def execute(self, query, params=None, **kwargs):
+            cursor = super().execute(query, params, **kwargs)
+            if isinstance(query, str) and "count(*) AS n FROM tasks.tasks" in query:
+                aggregates.append(query)
+                if len(aggregates) == 1:
+                    # Commit from another API connection once the first aggregate has read its snapshot.
+                    create(
+                        client,
+                        owner,
+                        title="Later task",
+                        project=project,
+                        category="later",
+                    )
+            return cursor
+
+    _, public_pem = keys
+    racing_client = TestClient(
+        create_app(
+            lambda: InterleavedConnection.connect(cluster.conninfo("tasks_api")),
+            TokenVerifier(public_pem, ISSUER),
+        )
+    )
+    stats = racing_client.get(
+        "/v1/tasks/stats",
+        params={"project": project, "group_by": "category"},
+        headers=owner,
+    )
+    assert stats.status_code == 200, stats.text
+    result = stats.json()
+    assert result["total"] == sum(group["count"] for group in result["groups"])
+    assert result == {"total": 1, "groups": [{"key": None, "count": 1}]}
+    assert len(aggregates) == 1
+
+    count_only = client.get(
+        "/v1/tasks/stats", params={"project": project}, headers=owner
+    )
+    assert count_only.status_code == 200, count_only.text
+    assert count_only.json() == {"total": 2, "groups": []}
+    empty = client.get(
+        "/v1/tasks/stats",
+        params={"project": f"{project}-empty", "group_by": "category"},
+        headers=owner,
+    )
+    assert empty.status_code == 200, empty.text
+    assert empty.json() == {"total": 0, "groups": []}
+
+
 # --- human owner ---------------------------------------------------------------
 
 

@@ -828,21 +828,22 @@ def create_app(
         precheck(caller, request_for(caller, "tasks.task:read", "*"), not_found=False)
         where, params = filters
         with bound(caller) as conn:
-            # nosemgrep: python.sqlalchemy.security.sqlalchemy-execute-raw-query.sqlalchemy-execute-raw-query -- the WHERE text is a fixed template from task_filters; every value is bound as a named %(...)s parameter
-            counted = conn.execute(
-                f"SELECT count(*) AS n FROM tasks.tasks{where}", params
-            ).fetchone()
-            assert counted is not None  # an aggregate without GROUP BY yields one row
-            total = counted["n"]
-            groups: list[StatGroup] = []
-            if group_by:
+            if group_by is not None:
                 rows = conn.execute(
                     f"SELECT {group_by}::text AS key, count(*) AS n FROM tasks.tasks{where}"
                     f" GROUP BY {group_by} ORDER BY n DESC, key",
                     params,
                 ).fetchall()
                 groups = [StatGroup(key=row["key"], count=row["n"]) for row in rows]
-        return TaskStats(total=total, groups=groups)
+                return TaskStats(
+                    total=sum(group.count for group in groups), groups=groups
+                )
+            # nosemgrep: python.sqlalchemy.security.sqlalchemy-execute-raw-query.sqlalchemy-execute-raw-query -- the WHERE text is a fixed template from task_filters; every value is bound as a named %(...)s parameter
+            counted = conn.execute(
+                f"SELECT count(*) AS n FROM tasks.tasks{where}", params
+            ).fetchone()
+            assert counted is not None  # an aggregate without GROUP BY yields one row
+        return TaskStats(total=counted["n"], groups=[])
 
     @app.get(
         "/v1/tasks/number/{number}",
