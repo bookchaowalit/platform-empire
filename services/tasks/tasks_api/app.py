@@ -15,11 +15,13 @@ same as resources that do not exist.
 
 # No `from __future__ import annotations`: FastAPI resolves the dependency
 # annotations declared inside create_app at runtime.
+import asyncio
 import hashlib
 import json
 import logging
 import os
 import re
+import time
 import uuid
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
@@ -34,8 +36,11 @@ from empire_authz import AuthorizationDenied, Request, Resource, authorize, enfo
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Response
 from fastapi import Path as Path_
 from fastapi import Request as HttpRequest
-from psycopg.rows import DictRow, dict_row
+from fastapi.responses import JSONResponse
+from psycopg import sql
+from psycopg.rows import DictRow, dict_row, tuple_row
 from pydantic import BaseModel, ConfigDict, Field
+from starlette.concurrency import run_in_threadpool
 
 from empire_platform.token_exchange import MCP_ISSUER
 from tasks_api.auth import (
@@ -95,6 +100,8 @@ CALENDAR_FIELDS = {"calendar_event_id"}
 CORRELATION = re.compile(r"^[A-Za-z0-9._:-]{8,128}$")
 correlation_id: ContextVar[str] = ContextVar("correlation_id", default="")
 log = logging.getLogger("tasks_api")
+READINESS_CACHE_SECONDS = 1.0
+READINESS_RESPONSE_SECONDS = 7.0
 
 
 class TaskCreate(BaseModel):
@@ -471,6 +478,8 @@ def row_hash(row: dict[str, Any] | None) -> str | None:
 def create_app(
     connect: Callable[[], psycopg.Connection[Any]],
     verifier: TokenVerifier,
+    *,
+    readiness_connect: Callable[[], psycopg.Connection[Any]] | None = None,
 ) -> FastAPI:
     app = FastAPI(title="Tasks API", version="1.0.0", description=__doc__)
 
@@ -703,6 +712,65 @@ def create_app(
     @app.get("/health")
     def health() -> dict[str, str]:
         return {"status": "ok"}
+
+    def task_database_ready() -> bool:
+        try:
+            with (
+                (readiness_connect or connect)() as conn,
+                conn.transaction(),
+                conn.cursor(row_factory=tuple_row) as probe,
+            ):
+                probe.execute("SET TRANSACTION READ ONLY")
+                probe.execute("SET LOCAL statement_timeout = '1s'")
+                probe.execute("SELECT current_user = 'tasks_api'")
+                ready = probe.fetchone() == (True,)
+                if ready:
+                    # Check the task projection and grants without a tenant or row scan.
+                    probe.execute(
+                        sql.SQL("SELECT {} FROM tasks.tasks LIMIT 0").format(
+                            sql.SQL(TASK_FIELDS)
+                        )
+                    )
+        except (psycopg.Error, SystemExit):
+            # HostedCluster uses SystemExit for a missing or invalid connection configuration.
+            return False
+        except Exception as exc:  # noqa: BLE001 - health probes return the same bounded result on unexpected faults
+            log.error("Tasks readiness probe failed (%s)", type(exc).__name__)
+            return False
+        return ready
+
+    readiness_probe: asyncio.Task[bool] | None = None
+    readiness_result: tuple[float, bool] | None = None
+
+    async def refresh_readiness() -> bool:
+        nonlocal readiness_result
+        ready = await run_in_threadpool(task_database_ready)
+        readiness_result = (time.monotonic(), ready)
+        return ready
+
+    @app.get("/readyz", include_in_schema=False)
+    async def readyz() -> JSONResponse:
+        nonlocal readiness_probe
+        if (
+            readiness_result
+            and time.monotonic() - readiness_result[0] < READINESS_CACHE_SECONDS
+        ):
+            ready = readiness_result[1]
+        else:
+            if readiness_probe is None or readiness_probe.done():
+                readiness_probe = asyncio.create_task(refresh_readiness())
+            try:
+                # A request deadline or cancellation leaves the shared probe running.
+                ready = await asyncio.wait_for(
+                    asyncio.shield(readiness_probe), timeout=READINESS_RESPONSE_SECONDS
+                )
+            except TimeoutError:
+                ready = False
+        return JSONResponse(
+            {"status": "ready" if ready else "unavailable"},
+            status_code=200 if ready else 503,
+            headers={"Cache-Control": "no-store"},
+        )
 
     def task_filters(
         status: Annotated[list[Status] | None, Query()] = None,
@@ -2073,7 +2141,13 @@ def main() -> None:
         identity_public_key_pem=config.identity_public_key_pem,
     )
     cluster = default_cluster()
-    app = create_app(lambda: cluster.connect("tasks_api"), verifier)
+    app = create_app(
+        lambda: cluster.connect("tasks_api"),
+        verifier,
+        readiness_connect=lambda: cluster.connect(
+            "tasks_api", connect_timeout=5, tcp_user_timeout=5000
+        ),
+    )
     # Cells may verify tokens against this JWK Set instead of a pinned PEM (platform-identity step 1).
     from empire_platform import jwks
 
