@@ -23,6 +23,9 @@ Since sales-crm `f976d8b` the crm-income webhook writes signed adjustment rows
     shared across payouts in a run and seeded from earlier reconciliations' `adjustment_allocations`, so one
     cumulative row can cover several refunds and two equal refunds in different payouts use two rows (review
     of #19, 2026-11-11).
+  - Live allocation uses the reconciliation returned by the finance cell, including after an
+    idempotent replay. If a payout fails while unallocated refund rows remain, the next run
+    reads persisted allocations before processing later payouts.
   - dispute adjustments (`type = adjustment` with a dispute source, or `reporting_category`
     `dispute` / `dispute_reversal`): the `dispute` and `dispute_fee` rows whose
     `notes.stripe.balance_transaction` is the balance transaction id.
@@ -60,3 +63,6 @@ Since sales-crm `f976d8b` the crm-income webhook writes signed adjustment rows
   ledger row (`dispute`, `dispute_fee`).
 - AC-7 a fee transaction returned by its idempotency key with an amount other than the computed fee (an
   interrupted earlier run) makes the reconciliation an `exception` with `fee_transaction_mismatch`.
+- AC-10 transport loss before or after a reconciliation commits defers later payouts that may share
+  refund rows. Re-running with complete ledger data uses each refund amount once and preserves the
+  existing payout transfer and fee rows.
