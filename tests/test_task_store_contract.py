@@ -1,13 +1,11 @@
-"""Solo Empire's TaskStore adapter behaves the same on SQLite and on the Tasks API.
+"""Compare the platform-ops-cli TaskStore adapter against its SQLite test double.
 
-The adapter lives in the Solo Empire repository (infra/scripts/utils/task_store.py); its SQLite
-backend is retired and kept only as a test double (infra/tests/support/sqlite_task_store.py);
-this test runs one writer scenario against both backends over real HTTP and
-compares the outcomes. Skipped when this checkout is not inside Solo Empire.
+Set SOLO_OPS_ROOT to the platform-ops-cli checkout to run the optional HTTP contract tests.
 """
 
 from __future__ import annotations
 
+import os
 import socket
 import sqlite3
 import sys
@@ -25,16 +23,10 @@ from tasks_api.auth import TokenVerifier
 from empire_platform.devtoken import key_pair, mint
 from empire_platform.permissions import TASKS_OWNER
 
-ADAPTER_DIR = next(
-    (
-        p / "infra" / "scripts" / "utils"
-        for p in Path(__file__).resolve().parents
-        if (p / "infra" / "scripts" / "utils" / "task_store.py").is_file()
-    ),
-    None,
-)
+ops_root = os.environ.get("SOLO_OPS_ROOT")
+OPS_ROOT = Path(ops_root).resolve() if ops_root else None
 pytestmark = pytest.mark.skipif(
-    ADAPTER_DIR is None, reason="not inside a Solo Empire checkout"
+    OPS_ROOT is None, reason="set SOLO_OPS_ROOT to the platform-ops-cli checkout"
 )
 SCHEMA = Path(__file__).parent / "fixtures" / "sqlite_tasks_schema.sql"
 ISSUER = "empire-store-contract"
@@ -42,22 +34,34 @@ ISSUER = "empire-store-contract"
 
 @pytest.fixture(scope="module")
 def task_store():
-    sys.path.insert(0, str(ADAPTER_DIR))
-    import task_store as module
+    assert OPS_ROOT is not None
+    adapter_dir = OPS_ROOT / "infra" / "scripts" / "utils"
+    if not (adapter_dir / "task_store.py").is_file():
+        pytest.fail("SOLO_OPS_ROOT must point to a platform-ops-cli checkout")
+    sys.path.insert(0, str(adapter_dir))
+    try:
+        import task_store as module
 
-    yield module
-    sys.path.remove(str(ADAPTER_DIR))
+        yield module
+    finally:
+        sys.path.remove(str(adapter_dir))
 
 
 @pytest.fixture(scope="module")
 def sqlite_store():
-    """The SQLite task backend was retired on 2026-10-09; it survives only as a test double in Solo Empire."""
-    support = ADAPTER_DIR.parents[1] / "tests" / "support"
+    assert OPS_ROOT is not None
+    support = OPS_ROOT / "infra" / "tests" / "support"
+    if not (support / "sqlite_task_store.py").is_file():
+        pytest.fail(
+            "SOLO_OPS_ROOT must point to a platform-ops-cli checkout with test support"
+        )
     sys.path.insert(0, str(support))
-    import sqlite_task_store
+    try:
+        import sqlite_task_store
 
-    yield sqlite_task_store.SqliteTaskStore
-    sys.path.remove(str(support))
+        yield sqlite_task_store.SqliteTaskStore
+    finally:
+        sys.path.remove(str(support))
 
 
 @pytest.fixture(scope="module")

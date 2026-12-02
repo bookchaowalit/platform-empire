@@ -33,6 +33,12 @@ uv pip install --python .venv/bin/python -e ".[dev]"
 .venv/bin/tasks-api            # http://127.0.0.1:3601, tokens from empire-dev-token
 ```
 
+Run the optional TaskStore HTTP contract tests with a local `platform-ops-cli` checkout.
+
+```bash
+SOLO_OPS_ROOT=/path/to/platform-ops-cli .venv/bin/python -m pytest -q tests/test_task_store_contract.py
+```
+
 ## Recurring tasks
 
 `empire-recurring [--dry-run] [--until YYYY-MM-DD]` (`src/empire_platform/recurring.py`)
