@@ -112,6 +112,7 @@ class Report:
             "payout_reconciled": 0,
             "would_reconcile": 0,
             "payout_unchanged": 0,
+            "payout_deferred": 0,
             "errors": 0,
         }
     )
@@ -343,6 +344,15 @@ def refund_minor(row: Mapping[str, Any]) -> int:
     return round(abs(float(row.get("amount") or 0)) * 100)
 
 
+def consume_refund_allocations(
+    left: dict[int, int], allocations: Mapping[str, int]
+) -> None:
+    for key, minor in allocations.items():
+        row_id = int(key)
+        if row_id in left:
+            left[row_id] = max(0, left[row_id] - int(minor))
+
+
 def refund_balances(
     adjustments: list[dict[str, Any]], reconciliations: list[dict[str, Any]]
 ) -> dict[int, int]:
@@ -353,16 +363,9 @@ def refund_balances(
         if r.get("entry_type") == "refund"
     }
     for recon in reconciliations:
-        try:
-            notes = json.loads(recon.get("notes") or "{}")
-        except ValueError:
-            continue
-        allocations = (
-            notes.get("adjustment_allocations") if isinstance(notes, dict) else None
+        consume_refund_allocations(
+            left, _notes(recon).get("adjustment_allocations") or {}
         )
-        for row_id, minor in (allocations or {}).items():
-            if int(row_id) in left:
-                left[int(row_id)] = max(0, left[int(row_id)] - int(minor))
     return left
 
 
@@ -373,14 +376,18 @@ def match_adjustments(
 ) -> tuple[list[int], list[str], int, dict[int, int]]:
     """Tie refund/dispute balance transactions to crm-income adjustment rows (SPEC-001).
 
-    Refunds are allocated by amount against ``refund_left`` (unallocated minor units per refund
-    row, shared across payouts and updated in place), so one cumulative row can cover several
+    Refunds are allocated by amount against a copy of ``refund_left`` (unallocated minor units
+    per refund row), so one cumulative row can cover several
     refunds and two equal refunds in different payouts use two rows. Returns the matched row
     ids, the unmatched balance transaction ids, the dispute fee (minor units) already booked as
     ledger ``dispute_fee`` rows (the payout ``fee`` transaction leaves it out), and the refund
     allocations made here.
     """
-    left = refund_left if refund_left is not None else refund_balances(adjustments, [])
+    left = (
+        refund_left.copy()
+        if refund_left is not None
+        else refund_balances(adjustments, [])
+    )
     matched: list[int] = []
     unmatched: list[str] = []
     allocations: dict[int, int] = {}
@@ -549,6 +556,8 @@ def reconcile_payout(
                 "expected": max(fees, 0.0),
             }
     if dry_run:
+        if refund_left is not None:
+            consume_refund_allocations(refund_left, summary["adjustment_allocations"])
         report.log("would_reconcile", **summary)
         return
     stripe_account = ensure_account(
@@ -616,7 +625,7 @@ def reconcile_payout(
             int(row["id"]), {**notes, "cash_reconciled": True, "payout": payout_id}
         )
     started = min((t["created"] for t in txns), default=payout["created"])
-    finance.reconciliations.create(
+    saved = finance.reconciliations.create(
         {
             "account_id": stripe_account,
             "period_start": _day(started),
@@ -640,6 +649,13 @@ def reconcile_payout(
         },
         key=f"stripe:{payout_id}:reconciliation",
     )
+    saved_notes = _notes(saved)
+    if refund_left is not None:
+        consume_refund_allocations(
+            refund_left, saved_notes.get("adjustment_allocations") or {}
+        )
+    # An idempotent response can describe a reconciliation written by an earlier attempt.
+    summary = {key: saved_notes.get(key, value) for key, value in summary.items()}
     report.log("payout_reconciled", **summary)
 
 
@@ -668,7 +684,10 @@ def run(
         status=payout_status,
         **{"arrival_date[gte]": since, "expand[]": "data.destination"},
     )
-    for payout in sorted(payouts, key=lambda p: p["arrival_date"]):
+    ordered_payouts = sorted(
+        payouts, key=lambda p: (p["arrival_date"], p["created"], p["id"])
+    )
+    for index, payout in enumerate(ordered_payouts):
         try:
             reconcile_payout(
                 payout,
@@ -696,6 +715,17 @@ def run(
                 kind=type(exc).__name__,
                 status=status,
             )
+            # Even a failed balance read can hide refunds needed by a later payout. A retry
+            # rebuilds the balances from saved reconciliations before going past this payout.
+            if any(refund_left.values()):
+                for later in ordered_payouts[index + 1 :]:
+                    if later["id"] not in done:
+                        report.log(
+                            "payout_deferred",
+                            payout=later["id"],
+                            blocked_by=payout["id"],
+                        )
+                break
 
 
 def heartbeat(env: Mapping[str, str], ok: bool, detail: str) -> None:

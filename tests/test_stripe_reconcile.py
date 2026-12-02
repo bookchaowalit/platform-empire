@@ -486,6 +486,99 @@ def test_equal_refunds_in_two_payouts_use_two_ledger_rows():
     assert second["status"] == "matched"
 
 
+def _with_two_payout_refunds(world: World) -> None:
+    world.bts["txn_re1"] = _refund_txn("txn_re1", "re_1", 100000)
+    world.bts["txn_re2"] = _refund_txn("txn_re2", "re_2", 100000)
+    world.bts["txn_topup"] = {
+        "id": "txn_topup",
+        "type": "topup",
+        "amount": 300000,
+        "fee": 0,
+        "net": 300000,
+        "currency": "thb",
+        "created": ARRIVAL,
+    }
+    world.in_payout["po_1"].append("txn_re1")
+    first_amount = world.payouts[0]["amount"]
+    assert isinstance(first_amount, int)
+    world.payouts[0]["amount"] = first_amount - 100000
+    world.payouts.append(
+        {
+            **world.payouts[0],
+            "id": "po_2",
+            "arrival_date": ARRIVAL + 86400,
+            "amount": 200000,
+        }
+    )
+    world.in_payout["po_2"] = ["txn_re2", "txn_topup"]
+
+
+@pytest.mark.parametrize("committed_before_failure", [False, True])
+def test_failed_payout_defers_later_refunds_until_reconciliation_is_confirmed(
+    committed_before_failure, monkeypatch
+):
+    world = World()
+    _with_two_payout_refunds(world)
+    world.revenue.append(_refund_row(10, 100000))
+
+    original = world.cell
+    fail_once = True
+
+    def cell(plural):
+        respond = original(plural)
+
+        def fail(request):
+            nonlocal fail_once
+            if (
+                fail_once
+                and request.headers.get("Idempotency-Key")
+                == "stripe:po_1:reconciliation"
+            ):
+                fail_once = False
+                if committed_before_failure:
+                    respond(request)
+                raise httpx.ReadError("fixture response lost", request=request)
+            return respond(request)
+
+        return fail
+
+    monkeypatch.setattr(world, "cell", cell)
+    first = world.run()
+    assert first.counts["errors"] == 1
+    assert not any("po_2" in write for write in world.writes)
+    assert first.counts["payout_deferred"] == 1
+    assert len(world.cells["reconciliations"]) == int(committed_before_failure)
+
+    world.revenue.append(_refund_row(13, 100000))
+    assert world.run().counts["errors"] == 0
+    older, newer = world.cells["reconciliations"]
+    assert (older["status"], newer["status"]) == ("matched", "matched")
+    assert json.loads(older["notes"])["adjustment_allocations"] == {"10": 100000}
+    assert json.loads(newer["notes"])["adjustment_allocations"] == {"13": 100000}
+    assert world.writes.count("transactions:stripe:po_1:transfer") == 1
+    assert world.writes.count("transactions:stripe:po_1:fee") == 1
+
+
+def test_idempotent_response_reserves_the_refund_amount_actually_saved(capsys):
+    world = World()
+    _with_two_payout_refunds(world)
+    world.revenue.extend([_refund_row(10, 100000), _refund_row(13, 100000)])
+    # The first reconciliation committed after the initial listing and wins the POST replay.
+    world.keys["stripe:po_1:reconciliation"] = {
+        "id": 99,
+        "source_ref": "po_1",
+        "notes": json.dumps({"adjustment_allocations": {"13": 100000}}),
+    }
+
+    assert world.run().counts["errors"] == 0
+    [newer] = world.cells["reconciliations"]
+    assert newer["status"] == "matched"
+    assert json.loads(newer["notes"])["adjustment_allocations"] == {"10": 100000}
+    logged = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    older = next(line for line in logged if line.get("payout") == "po_1")
+    assert older["adjustment_allocations"] == {"13": 100000}
+
+
 def test_one_cumulative_row_covers_two_refunds():
     world = World()
     world.revenue.append(

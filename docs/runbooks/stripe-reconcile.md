@@ -36,8 +36,14 @@ empire-stripe-reconcile                                        # write
 ```
 
 Output: one JSON line per item (`stripe_reconcile.fee_recorded`, `.would_reconcile`,
-`.payout_reconciled`, `.payout_unchanged`, `.error`, …) and a final `stripe_reconcile.run` line.
-Exit 1 when an item failed (the rest still ran), 2 when configuration is missing.
+`.payout_reconciled`, `.payout_unchanged`, `.payout_deferred`, `.error`, …) and a final
+`stripe_reconcile.run` line. Exit 1 when an item failed and 2 when configuration is missing.
+
+Refund allocations are shared across payouts in arrival order. Each live payout consumes the
+allocations from the reconciliation returned by the finance cell. When a payout fails and the
+run still has unallocated refund rows, later payouts wait until the next run. Check the
+`payout_deferred` log and the preceding `error` for the blocking payout. On retry the job reads
+stored reconciliations first and reuses the payout's transfer, fee and reconciliation keys.
 
 ## Variables (Railway service only, values from Infisical, never printed)
 
