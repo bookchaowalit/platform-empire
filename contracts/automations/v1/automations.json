@@ -839,9 +839,10 @@
         "bookchaowalit/solo-empire-content-frontend:lib/campaigns.ts",
         "bookchaowalit/solo-empire-content-frontend:lib/calendar.ts",
         "bookchaowalit/solo-empire-content-frontend:lib/series.ts",
-        "bookchaowalit/solo-empire-content-frontend:lib/publishing.ts"
+        "bookchaowalit/solo-empire-content-frontend:lib/publishing.ts",
+        "bookchaowalit/solo-empire-content-frontend:lib/listening.ts"
       ],
-      "does": "serves the Content web app (owner-only) through solo-empire-content-api: lists, creates and edits marketing campaigns, content calendar items, series episodes with their metrics and published content",
+      "does": "serves the Content web app (owner-only) through solo-empire-content-api: lists, creates and edits marketing campaigns, content calendar items, series episodes with their metrics and published content; reads X social listening (signals, claims, analyses, query plan) from the intake cell and edits its watchlist",
       "scopes": [
         "content.campaign:read",
         "content.campaign:write",
@@ -852,7 +853,11 @@
         "content.content-series-episode:read",
         "content.content-series-episode:write",
         "content.content-series-episode-metric:read",
-        "content.content-series-episode-metric:write"
+        "content.content-series-episode-metric:write",
+        "intake.x-post:read",
+        "intake.x-query:read",
+        "intake.x-watch:read",
+        "intake.x-watch:write"
       ]
     },
     {
