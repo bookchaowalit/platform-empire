@@ -119,6 +119,7 @@ class Report:
             "would_update": 0,
             "would_upsert": 0,
             "errors": 0,
+            "rate_limited": 0,
         }
     )
 
@@ -187,6 +188,7 @@ def github_issues(
     owners: Iterable[str],
     bot_repos: Iterable[str] = (),
     pace: Callable[[], None] = lambda: None,
+    sleep: Callable[[float], None] | None = None,
 ) -> Iterator[Mapping[str, Any]]:
     """Open issues, and issues closed in the last 30 days, labelled autopilot or backlog."""
     users = " ".join(f"user:{o}" for o in owners)
@@ -198,10 +200,12 @@ def github_issues(
         query = f"is:issue {state} label:autopilot,backlog {users}"
         for page in range(1, 11):  # the search API returns at most 1,000 results
             pace()
-            response = gh.get(
-                "/search/issues", params={"q": query, "per_page": 100, "page": page}
+            response = search(
+                gh,
+                "/search/issues",
+                {"q": query, "per_page": 100, "page": page},
+                sleep,
             )
-            response.raise_for_status()
             items = response.json()["items"]
             yield from (
                 i for i in items if "pull_request" not in i and trusted(i, bot_repos)
@@ -414,6 +418,66 @@ class SearchPace:
         self.last = self.clock()
 
 
+# GitHub's search answers 403 or 429 when its primary or secondary rate limit is hit
+# (backlog-sync 2026-12-07 14:05Z and 15:05Z: "You have exceeded a secondary rate limit").
+# The search waits as GitHub asks (Retry-After, else the primary reset, else one minute)
+# and tries once more; a wait longer than the cap is not taken. A second refusal skips that
+# owner group as ``rate_limited``: it is not an error, because the next hourly run reads it.
+SEARCH_RATE_LIMIT_STATUS = frozenset({403, 429})
+SEARCH_RATE_LIMIT_WAIT_SECONDS = 60.0
+SEARCH_RATE_LIMIT_MAX_WAIT_SECONDS = 120.0
+
+
+class SearchRateLimited(httpx.HTTPStatusError):
+    """GitHub search refused the request for its rate limit, also after one wait."""
+
+
+def rate_limit_wait(response: httpx.Response, now: float) -> float | None:
+    """Seconds GitHub asks to wait, or None when the response is not a rate limit."""
+    if response.status_code not in SEARCH_RATE_LIMIT_STATUS:
+        return None
+    headers = response.headers
+    retry_after = headers.get("retry-after", "")
+    if retry_after.isdigit():
+        return float(retry_after)
+    if headers.get("x-ratelimit-remaining") == "0":
+        reset = headers.get("x-ratelimit-reset", "")
+        return (
+            max(float(reset) - now, 1.0)
+            if reset.isdigit()
+            else SEARCH_RATE_LIMIT_WAIT_SECONDS
+        )
+    try:
+        message = str(response.json().get("message", ""))
+    except ValueError:
+        return None
+    return SEARCH_RATE_LIMIT_WAIT_SECONDS if "rate limit" in message.lower() else None
+
+
+def search(
+    gh: httpx.Client,
+    path: str,
+    params: Mapping[str, Any],
+    sleep: Callable[[float], None] | None = None,
+    now: Callable[[], float] = time.time,
+) -> httpx.Response:
+    """One GitHub search; a rate limit is waited out once (raises SearchRateLimited)."""
+    response = gh.get(path, params=dict(params))
+    wait = rate_limit_wait(response, now())
+    if wait is not None and wait <= SEARCH_RATE_LIMIT_MAX_WAIT_SECONDS:
+        (sleep or time.sleep)(wait)
+        response = gh.get(path, params=dict(params))
+        wait = rate_limit_wait(response, now())
+    if wait is not None:
+        raise SearchRateLimited(
+            f"GitHub search rate limit ({response.status_code})",
+            request=response.request,
+            response=response,
+        )
+    response.raise_for_status()
+    return response
+
+
 # A file download that fails (timeout, reset, corrupt body) skips that file. After this many
 # for one file kind in one owner group, that kind stops downloading, so 30 s timeouts cannot
 # pile up (the read deadline bounds the rest); other kinds and groups keep their own budget.
@@ -441,6 +505,7 @@ def file_items(
     report: Report,
     pace: Callable[[], None] = lambda: None,
     failures: FileFailures | None = None,
+    sleep: Callable[[float], None] | None = None,
 ) -> Iterator[Item]:
     users = " ".join(f"user:{o}" for o in owners)
     failures = failures if failures is not None else FileFailures()
@@ -449,11 +514,12 @@ def file_items(
             0  # a budget per file kind: broken reviews never block incidents
         )
         pace()
-        response = gh.get(
+        response = search(
+            gh,
             "/search/code",
-            params={"q": f"{terms} extension:md {users}", "per_page": 100},
+            {"q": f"{terms} extension:md {users}", "per_page": 100},
+            sleep,
         )
-        response.raise_for_status()
         for hit in response.json()["items"]:
             if failures.exhausted:
                 report.log(
@@ -829,6 +895,15 @@ def collect(
                 if read_deadline is not None and time.monotonic() > read_deadline:
                     raise RunDeadline("read deadline: the source was not read")
                 part = list(read())  # a group that fails midway adds nothing
+            except SearchRateLimited as exc:  # throttled twice: the next run reads it
+                where = {} if scope is None else {"owners": scope}
+                report.log(
+                    "rate_limited",
+                    source=source,
+                    **where,
+                    status=exc.response.status_code,
+                )
+                continue
             except (
                 httpx.HTTPError
             ) as exc:  # a source that is down is skipped, not fatal
@@ -1081,7 +1156,10 @@ def main(argv: list[str] | None = None, env: Mapping[str, str] | None = None) ->
         )
     )
     if not args.dry_run:
-        heartbeat(env, ok, f"errors={report.counts['errors']}")
+        detail = f"errors={report.counts['errors']}"
+        if report.counts["rate_limited"]:
+            detail += f" rate_limited={report.counts['rate_limited']}"
+        heartbeat(env, ok, detail)
     return 0 if ok else 1
 
 
