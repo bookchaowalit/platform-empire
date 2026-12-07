@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import json
 import time
+import uuid
 
 import httpx
 import pytest
@@ -13,8 +14,11 @@ from empire_platform import hosted_rotate as hr
 from empire_platform import rotate
 
 
-def _jwt(exp: float) -> str:
-    body = base64.urlsafe_b64encode(json.dumps({"exp": int(exp)}).encode()).rstrip(b"=")
+def _jwt(exp: float, delegation: str | None = None) -> str:
+    claims: dict = {"exp": int(exp)}
+    if delegation:
+        claims["del"] = delegation
+    body = base64.urlsafe_b64encode(json.dumps(claims).encode()).rstrip(b"=")
     return f"e30.{body.decode()}.sig"
 
 
@@ -48,6 +52,9 @@ class Recorder:
         self.cloudflare_user_token = False
         self.infisical_auth = True
         self.vercel_failed: list = []
+        self.vercel_value: str | None = deployed
+        self.vercel_sensitive = False
+        self.infisical_value: str | None = deployed
         self.calls: list[tuple[str, str, dict]] = []
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
@@ -71,6 +78,18 @@ class Recorder:
             return httpx.Response(
                 200, json={"deployments": [{"uid": "d1", "name": "owner-web"}]}
             )
+        if "vercel" in url and request.method == "GET" and "/v10/projects/" in url:
+            envs = [
+                {"id": "env2", "key": "EMPIRE_CELL_TOKEN", "target": ["preview"]},
+            ]
+            if self.vercel_value is not None:
+                envs.append(
+                    {"id": "env1", "key": "EMPIRE_CELL_TOKEN", "target": ["production"]}
+                )
+            return httpx.Response(200, json={"envs": envs})
+        if "vercel" in url and "/v1/projects/" in url and "/env/env1" in url:
+            value = "" if self.vercel_sensitive else self.vercel_value
+            return httpx.Response(200, json={"value": value})
         if "vercel" in url and "/v9/projects/" in url:
             return httpx.Response(200 if self.vercel_auth else 403, json={})
         if "cloudflare" in url and "/tokens/verify" in url:
@@ -78,6 +97,12 @@ class Recorder:
             return httpx.Response(
                 200 if ok else 401,
                 json={"result": {"status": "active"} if ok else None},
+            )
+        if "infisical" in url and request.method == "GET":
+            if self.infisical_value is None:
+                return httpx.Response(404, json={})
+            return httpx.Response(
+                200, json={"secret": {"secretValue": self.infisical_value}}
             )
         if "infisical" in url and "ROTATE_PREFLIGHT_AT" in url:
             return httpx.Response(200 if self.infisical_auth else 403, json={})
@@ -149,12 +174,86 @@ def test_contract_loads_for_both_rotations():
     assert {t.provider for t in legacy} == {"railway", "vercel"}
 
 
-def test_fresh_railway_token_is_not_due_but_unreadable_providers_always_are():
+def test_fresh_copies_are_not_due_but_a_worker_secret_always_is():
     recorder = Recorder(_jwt(time.time() + 25 * 86400))
     apis, _ = _apis(recorder)
     due = hr.due_hosted(TARGETS, apis, 10, time.time(), force=False)
-    assert "goals-publisher" not in due
-    assert set(due) == {"solo-web", "owner-mcp"}
+    # A Cloudflare Worker secret cannot be read back, so owner-mcp rotates every run.
+    assert due == {"owner-mcp": "expiry not readable; rotate every run"}
+
+
+def test_a_fresh_vercel_token_is_not_due_and_its_project_is_not_redeployed(capsys):
+    recorder = Recorder(_jwt(time.time() + 25 * 86400))
+    apis, _ = _apis(recorder)
+    due = hr.due_hosted(TARGETS[1:2], apis, 10, time.time(), force=False)
+    assert due == {}
+    assert hr.run(TARGETS[1:2], due, lambda n: {}, apis, False) == 0
+    assert not any("/v13/deployments" in u for _, u, _ in recorder.calls)
+    assert '"action": "none"' in capsys.readouterr().out
+
+
+def test_an_expiring_or_missing_vercel_or_infisical_copy_is_due():
+    for value in (_jwt(time.time() + 3 * 86400), None):
+        recorder = Recorder(value)
+        apis, _ = _apis(recorder)
+        due = hr.due_hosted(
+            [TARGETS[1], TARGETS[3]], apis, 10, time.time(), force=False
+        )
+        assert due == {
+            "solo-web": "deployed token missing or expiring",
+            "owner-mcp": "deployed token missing or expiring",
+        }
+
+
+def test_a_vercel_value_that_cannot_be_read_back_is_due():
+    recorder = Recorder(_jwt(time.time() + 25 * 86400))
+    recorder.vercel_sensitive = True  # Vercel returns no value for a sensitive variable
+    apis, _ = _apis(recorder)
+    due = hr.due_hosted(TARGETS[1:2], apis, 10, time.time(), force=False)
+    assert due == {"solo-web": "deployed token unreadable (RuntimeError)"}
+
+
+def _state(delegation: str | None, kept: bool = True):
+    from empire_platform.automations import DelegationState
+
+    return DelegationState(uuid.UUID(delegation) if delegation else None, kept)
+
+
+def test_delegations_decide_before_the_copies():
+    active = str(uuid.uuid4())
+    recorder = Recorder(_jwt(time.time() + 25 * 86400, active))
+    apis, _ = _apis(recorder)
+    targets = TARGETS[:2]
+    now = time.time()
+
+    def due(states):
+        return hr.due_hosted(targets, apis, 10, now, False, states)
+
+    current = {"goals-publisher": _state(active), "solo-web": _state(active)}
+    assert due(current) == {}
+    # The registry scopes changed (or the delegation is closing): provisioning renews it.
+    assert due({**current, "solo-web": _state(active, kept=False)}) == {
+        "solo-web": "delegation changes (scopes or expiry)"
+    }
+    # The deployed copy was minted from a delegation that is no longer the active one.
+    other = str(uuid.uuid4())
+    assert due({**current, "solo-web": _state(other)}) == {
+        "solo-web": "deployed token is from another delegation"
+    }
+    assert due({"goals-publisher": _state(active)}) == {
+        "solo-web": "not provisioned yet"
+    }
+    assert due({**current, "solo-web": _state(None)}) == {
+        "solo-web": "not provisioned yet"
+    }
+
+
+def test_force_needs_no_delegations():
+    recorder = Recorder(_jwt(time.time() + 25 * 86400))
+    apis, _ = _apis(recorder)
+    due = hr.due_hosted(TARGETS, apis, 10, time.time(), True, {})
+    assert set(due.values()) == {"forced"}
+    assert set(due) == {"goals-publisher", "solo-web", "owner-mcp"}
 
 
 def test_expiring_railway_token_is_due():
@@ -381,6 +480,7 @@ def test_a_dry_run_writes_nothing(monkeypatch):
     monkeypatch.setattr(hr, "preflight", lambda *a: calls.append("preflight"))
     monkeypatch.setattr(hr, "heartbeat", lambda *a: calls.append("heartbeat"))
     monkeypatch.setattr(hr, "load_hosted_targets", lambda: ([], 10))
+    monkeypatch.setattr(hr, "load_delegations", lambda workspace: {})
     env = {
         "EMPIRE_SIGNING_PRIVATE_KEY_PEM": "k",
         "EMPIRE_ROTATE_DRY_RUN": "1",

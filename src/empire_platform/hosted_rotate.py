@@ -1,10 +1,14 @@
 """Hosted automation-token rotation: a Railway cron, not a laptop crontab.
 
 Runs as ``EMPIRE_SERVICE=rotate`` in the platform-empire Railway project. It finds the
-automations from ``deployments.json`` whose deployed token expires within
-``rotate_within_days`` (or every one with ``EMPIRE_ROTATE_FORCE=1``), re-provisions
-them with the signing key from the environment and pushes each fresh token over
-the provider APIs:
+automations from ``deployments.json`` that are due (or every one with ``EMPIRE_ROTATE_FORCE=1``),
+re-provisions them with the signing key from the environment and pushes each fresh token over
+the provider APIs. An automation is due when a deployed copy (read back from Railway, Vercel and
+Infisical) is missing or expires within ``rotate_within_days``, when that copy was minted from a
+delegation that is no longer the active one, or when provisioning would renew the delegation
+(its scopes changed in the registry, or it is about to expire). A copy that cannot be read back
+(a Cloudflare Worker secret) makes its automation rotate on every run. Automations that are not
+due are left alone, so their Vercel projects are not redeployed.
 
 * ``railway``    service variable (Railway GraphQL; the service redeploys)
 * ``vercel``     production environment variable, then a redeploy of production
@@ -31,6 +35,7 @@ Environment:
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import tempfile
@@ -38,11 +43,14 @@ import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import httpx
 
 from empire_platform.rotate import DAY, DEPLOYMENTS, emit, token_exp
+
+if TYPE_CHECKING:
+    from empire_platform.automations import DelegationState
 
 RAILWAY_GRAPHQL = "https://backboard.railway.com/graphql/v2"
 # The top-level ``projects`` query needs a workspace id, even with a valid account token.
@@ -205,6 +213,38 @@ class VercelApi:
                 timeout=30,
             ).raise_for_status()
 
+    def read(self, project: str, name: str) -> str | None:
+        """The production value of ``name``, or None when the project has none. A variable whose
+        value Vercel does not return (type sensitive) raises: it cannot be judged."""
+        listing = self.client.get(
+            f"{VERCEL_API}/v10/projects/{project}/env",
+            params=self.params,
+            headers=self.headers,
+            timeout=30,
+        )
+        listing.raise_for_status()
+        env_id = next(
+            (
+                env.get("id")
+                for env in listing.json().get("envs") or []
+                if env.get("key") == name and "production" in (env.get("target") or [])
+            ),
+            None,
+        )
+        if not env_id:
+            return None
+        response = self.client.get(
+            f"{VERCEL_API}/v1/projects/{project}/env/{env_id}",
+            params=self.params,
+            headers=self.headers,
+            timeout=30,
+        )
+        response.raise_for_status()
+        value = response.json().get("value")
+        if not isinstance(value, str) or not value:
+            raise RuntimeError("vercel does not return this value")
+        return value
+
     def upsert(self, project: str, name: str, value: str) -> None:
         response = self.client.post(
             f"{VERCEL_API}/v10/projects/{project}/env",
@@ -361,6 +401,23 @@ class InfisicalApi:
             time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         )
 
+    def read(self, path: str, name: str) -> str | None:
+        response = self.client.get(
+            f"{INFISICAL_API}/api/v3/secrets/raw/{name}",
+            params={
+                "workspaceId": self.project,
+                "environment": self.env,
+                "secretPath": path,
+            },
+            headers=self.headers,
+            timeout=30,
+        )
+        if response.status_code == 404:
+            return None
+        response.raise_for_status()
+        value = (response.json().get("secret") or {}).get("secretValue")
+        return value if isinstance(value, str) and value else None
+
     def upsert(self, path: str, name: str, value: str) -> None:
         body = {
             "workspaceId": self.project,
@@ -420,42 +477,80 @@ def preflight(apis: Apis, targets: list[HostedTarget] | None = None) -> None:
             )
 
 
+READABLE = {"railway", "vercel", "infisical"}
+
+
+def token_claim(token: str | None, name: str) -> Any:
+    """One claim of a JWT payload (no verification; used only to decide what is due)."""
+    if not token or token.count(".") != 2:
+        return None
+    try:
+        payload = token.split(".")[1]
+        payload += "=" * (-len(payload) % 4)
+        return json.loads(base64.urlsafe_b64decode(payload)).get(name)
+    except (ValueError, TypeError, AttributeError):
+        return None
+
+
+def read_deployed(target: HostedTarget, apis: Apis) -> str | None:
+    """The token deployed at ``target``; the caller checks the provider is readable and set."""
+    # load_hosted_targets refuses a target without the fields its provider needs.
+    if target.provider == "railway":
+        assert apis.railway is not None
+        assert target.project is not None
+        assert target.service is not None
+        return apis.railway.read(target.project, target.service, target.variable)
+    if target.provider == "vercel":
+        assert apis.vercel is not None
+        assert target.project is not None
+        return apis.vercel.read(target.project, target.variable)
+    assert apis.infisical is not None
+    assert target.path is not None
+    return apis.infisical.read(target.path, target.variable)
+
+
 def due_hosted(
     targets: list[HostedTarget],
     apis: Apis,
     within_days: int,
     now: float,
     force: bool,
+    delegations: Mapping[str, DelegationState] | None = None,
 ) -> dict[str, str]:
-    """automation -> reason. Only Railway copies can be read back; the others rotate with them,
-    or always when an automation has no Railway copy (its expiry is unknown)."""
+    """automation -> reason it is due. Every copy is checked: one copy that is missing, expiring,
+    unreadable or minted from another delegation makes the whole automation due, and so does a
+    delegation provisioning would renew. ``delegations`` None skips the delegation checks."""
     limit = now + within_days * DAY
     due: dict[str, str] = {}
-    readable: set[str] = set()
     for target in targets:
+        automation = target.automation
+        if automation in due:
+            continue
         if force:
-            due.setdefault(target.automation, "forced")
+            due[automation] = "forced"
             continue
-        if target.provider != "railway" or apis.railway is None:
+        state = delegations.get(automation) if delegations is not None else None
+        if delegations is not None:
+            if state is None or state.delegation is None:
+                due[automation] = "not provisioned yet"
+                continue
+            if not state.kept:
+                due[automation] = "delegation changes (scopes or expiry)"
+                continue
+        if target.provider not in READABLE or getattr(apis, target.provider) is None:
+            due[automation] = "expiry not readable; rotate every run"
             continue
-        readable.add(target.automation)
-        if target.automation in due:
-            continue
-        # load_hosted_targets refuses a railway target without project and service.
-        assert target.project is not None
-        assert target.service is not None
         try:
-            exp = token_exp(
-                apis.railway.read(target.project, target.service, target.variable)
-            )
+            token = read_deployed(target, apis)
         except (httpx.HTTPError, LookupError, RuntimeError) as exc:
-            due[target.automation] = f"deployed token unreadable ({type(exc).__name__})"
+            due[automation] = f"deployed token unreadable ({type(exc).__name__})"
             continue
+        exp = token_exp(token)
         if exp is None or exp < limit:
-            due[target.automation] = "deployed token missing or expiring"
-    for target in targets:
-        if target.automation not in readable and target.automation not in due:
-            due[target.automation] = "expiry not readable; rotate every run"
+            due[automation] = "deployed token missing or expiring"
+            continue
+        if state is not None and token_claim(token, "del") != str(state.delegation):
+            due[automation] = "deployed token is from another delegation"
     return due
 
 
@@ -723,6 +818,27 @@ def provision_mint(
     return mint
 
 
+def load_delegations(workspace: str) -> dict[str, DelegationState]:
+    """The automations' delegation states in ``workspace`` (read-only)."""
+    from empire_platform.automations import delegation_states
+    from empire_platform.devdb import default_cluster
+
+    import psycopg
+
+    cluster = default_cluster()
+    try:
+        with cluster.connect("postgres") as conn:
+            row = conn.execute(
+                "SELECT id FROM platform.workspaces WHERE slug = %s", (workspace,)
+            ).fetchone()
+        if row is None:
+            raise LookupError(f"unknown workspace {workspace}")
+        return delegation_states(cluster, row[0])
+    except psycopg.Error as exc:
+        # Reported through the heartbeat like any other failed run; the message is not logged.
+        raise RuntimeError(f"delegations unreadable ({type(exc).__name__})") from None
+
+
 def main(env: Mapping[str, str] | None = None) -> int:
     env = os.environ if env is None else env
     private_pem = env.get("EMPIRE_SIGNING_PRIVATE_KEY_PEM", "").strip()
@@ -737,12 +853,16 @@ def main(env: Mapping[str, str] | None = None) -> int:
                 not dry_run
             ):  # the Infisical check writes a canary; a dry run changes nothing
                 preflight(apis, targets)
+            force = env.get("EMPIRE_ROTATE_FORCE") == "1"
             due = due_hosted(
                 targets,
                 apis,
                 within,
                 time.time(),
-                env.get("EMPIRE_ROTATE_FORCE") == "1",
+                force,
+                None
+                if force
+                else load_delegations(env.get("EMPIRE_ROTATE_WORKSPACE", "owner")),
             )
             failures = run(
                 targets,

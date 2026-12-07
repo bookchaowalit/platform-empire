@@ -83,6 +83,71 @@ def _grantor_refused(exc: psycopg.Error) -> bool:
     )
 
 
+def _active_delegation(
+    conn: psycopg.Connection[DictRow], identity: uuid.UUID, owner: uuid.UUID
+) -> DictRow | None:
+    return conn.execute(
+        "SELECT id, scopes::text[] AS scopes, expires_at FROM platform.delegations"
+        " WHERE grantee_identity_id = %s AND grantor_identity_id = %s AND revoked_at IS NULL"
+        " ORDER BY created_at DESC LIMIT 1",
+        (identity, owner),
+    ).fetchone()
+
+
+def _kept(current: DictRow, scopes: tuple[str, ...], now: datetime) -> bool:
+    """Provisioning keeps a delegation that has the registry scopes and is not about to expire."""
+    return (
+        tuple(sorted(current["scopes"])) == scopes
+        and current["expires_at"] - now > RENEW_BEFORE
+    )
+
+
+@dataclass(frozen=True)
+class DelegationState:
+    """What provisioning would do with an automation's delegation, read without changing it."""
+
+    delegation: uuid.UUID | None  # the active delegation, if any
+    kept: bool  # provisioning keeps it, so a token minted from it stays valid
+
+
+def delegation_states(
+    cluster: AnyCluster, workspace_id: uuid.UUID, registry: dict | None = None
+) -> dict[str, DelegationState]:
+    """automation -> its delegation state (read-only). A deployed token whose ``del`` claim is
+    not the active delegation, or whose delegation provisioning would renew, must be replaced."""
+    registry = registry or load_registry()
+    states: dict[str, DelegationState] = {}
+    now = datetime.now(UTC)
+    with cluster.connect("platform_api") as conn:
+        conn.row_factory = dict_row
+        conn.execute(
+            "SELECT set_config('app.workspace_id', %s, true)", (str(workspace_id),)
+        )
+        row = conn.execute(
+            "SELECT owner_identity_id FROM platform.workspaces WHERE id = %s",
+            (workspace_id,),
+        ).fetchone()
+        if row is None:
+            raise LookupError(f"unknown workspace {workspace_id}")
+        owner = row["owner_identity_id"]
+        for automation in registry["automations"]:
+            subject = f"automation:{workspace_id}:{automation['id']}"
+            identity = conn.execute(
+                "SELECT id FROM platform.identities WHERE external_subject = %s",
+                (subject,),
+            ).fetchone()
+            current = (
+                _active_delegation(conn, identity["id"], owner) if identity else None
+            )
+            states[automation["id"]] = DelegationState(
+                current["id"] if current else None,
+                current is not None
+                and _kept(current, tuple(sorted(automation["scopes"])), now),
+            )
+        conn.rollback()
+    return states
+
+
 def _provision_one(
     conn: psycopg.Connection[DictRow],
     workspace_id: uuid.UUID,
@@ -112,18 +177,8 @@ def _provision_one(
         )
     else:
         identity = row["id"]
-    current = conn.execute(
-        "SELECT id, scopes::text[] AS scopes, expires_at FROM platform.delegations"
-        " WHERE grantee_identity_id = %s AND grantor_identity_id = %s AND revoked_at IS NULL"
-        " ORDER BY created_at DESC LIMIT 1",
-        (identity, owner),
-    ).fetchone()
-    now = datetime.now(UTC)
-    if (
-        current
-        and tuple(sorted(current["scopes"])) == scopes
-        and current["expires_at"] - now > RENEW_BEFORE
-    ):
+    current = _active_delegation(conn, identity, owner)
+    if current and _kept(current, scopes, datetime.now(UTC)):
         return Provisioned(
             automation["id"],
             identity,
