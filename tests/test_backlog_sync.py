@@ -1124,3 +1124,113 @@ def test_broken_outcome_reviews_never_stop_the_incident_search():
     )
     assert items  # the incident file still syncs: the budget is per file kind
     assert report.counts["errors"] == sync.FILE_DOWNLOAD_FAILURES
+
+
+# --- GitHub search rate limit ----------------------------------------------------------
+
+SECONDARY = {
+    "message": "You have exceeded a secondary rate limit. Please wait a few minutes"
+}
+
+
+def test_a_search_rate_limit_is_waited_out_once_and_retried(monkeypatch):
+    slept: list[float] = []
+    monkeypatch.setattr(sync.time, "sleep", slept.append)
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.params["q"])
+        if len(calls) == 1:
+            return httpx.Response(403, json=SECONDARY, headers={"Retry-After": "7"})
+        return httpx.Response(200, json={"items": [issue(1)]})
+
+    report = sync.Report()
+    items = sync.collect(
+        ["github"], mock(handler), None, ["a"], "o", report, [OWNER_REPO]
+    )
+    assert slept == [7.0]
+    assert calls[0] == calls[1]  # the same search, sent again
+    assert len(items) == 1
+    assert report.counts["errors"] == report.counts["rate_limited"] == 0
+
+
+@pytest.mark.parametrize(
+    ("status", "headers", "body", "wait"),
+    [
+        (403, {}, SECONDARY, sync.SEARCH_RATE_LIMIT_WAIT_SECONDS),
+        (429, {"Retry-After": "30"}, {}, 30.0),
+        (403, {"x-ratelimit-remaining": "0", "x-ratelimit-reset": "1045"}, {}, 45.0),
+        (403, {}, {"message": "Resource not accessible by integration"}, None),
+        (404, {"Retry-After": "5"}, {}, None),
+        (502, {}, SECONDARY, None),
+    ],
+)
+def test_only_rate_limit_answers_are_waited_out(status, headers, body, wait):
+    response = httpx.Response(status, json=body, headers=headers)
+    assert sync.rate_limit_wait(response, now=1000.0) == wait
+
+
+def test_a_group_throttled_twice_is_skipped_as_rate_limited_not_as_an_error(
+    monkeypatch, capsys
+):
+    monkeypatch.setattr(sync.time, "sleep", lambda _: None)
+    captured = []
+    monkeypatch.setattr(sync, "capture", captured.append)
+
+    def limited(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(403, json=SECONDARY)
+
+    def fine(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"items": [issue(2)]})
+
+    report = sync.Report()
+    items = sync.collect(
+        ["github"],
+        {"a": mock(fine), "web": mock(limited)},
+        None,
+        ["a", "web"],
+        "o",
+        report,
+        [OWNER_REPO],
+    )
+    assert len(items) == 1  # the other owner still syncs
+    assert report.counts["errors"] == 0
+    assert report.counts["rate_limited"] == 1
+    assert captured == []  # a throttle is not a Sentry event
+    out = capsys.readouterr().out
+    assert '"event": "backlog.rate_limited"' in out
+    assert '"owners": "web"' in out
+
+
+def test_a_wait_longer_than_the_cap_is_not_taken(monkeypatch):
+    slept: list[float] = []
+    monkeypatch.setattr(sync.time, "sleep", slept.append)
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(1)
+        return httpx.Response(403, json=SECONDARY, headers={"Retry-After": "900"})
+
+    report = sync.Report()
+    assert sync.collect(["github"], mock(handler), None, ["a"], "o", report) == []
+    assert slept == []
+    assert len(calls) == 1
+    assert report.counts["rate_limited"] == 1
+
+
+def test_code_search_waits_out_a_rate_limit_too(monkeypatch):
+    slept: list[float] = []
+    monkeypatch.setattr(sync.time, "sleep", slept.append)
+    searches = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        searches.append(1)
+        if len(searches) == 1:
+            return httpx.Response(429, headers={"Retry-After": "3"})
+        return httpx.Response(200, json={"items": []})
+
+    report = sync.Report()
+    sync.collect(["files"], mock(handler), None, ["a"], "o", report, pace=lambda: None)
+    assert slept == [3.0]
+    assert len(searches) == len(sync.FILE_KINDS) + 1
+    assert report.counts["errors"] == report.counts["rate_limited"] == 0
