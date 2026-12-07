@@ -838,12 +838,15 @@
       "writers": [
         "bookchaowalit/solo-empire-content-frontend:lib/campaigns.ts",
         "bookchaowalit/solo-empire-content-frontend:lib/calendar.ts",
-        "bookchaowalit/solo-empire-content-frontend:lib/series.ts"
+        "bookchaowalit/solo-empire-content-frontend:lib/series.ts",
+        "bookchaowalit/solo-empire-content-frontend:lib/publishing.ts"
       ],
-      "does": "serves the Content web app (owner-only) through solo-empire-content-api: lists, creates and edits marketing campaigns, content calendar items and series episodes with their metrics",
+      "does": "serves the Content web app (owner-only) through solo-empire-content-api: lists, creates and edits marketing campaigns, content calendar items, series episodes with their metrics and published content",
       "scopes": [
         "content.campaign:read",
         "content.campaign:write",
+        "content.content:read",
+        "content.content:write",
         "content.content-calendar:read",
         "content.content-calendar:write",
         "content.content-series-episode:read",
