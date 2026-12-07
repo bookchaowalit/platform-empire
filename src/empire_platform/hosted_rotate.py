@@ -820,10 +820,10 @@ def provision_mint(
 
 def load_delegations(workspace: str) -> dict[str, DelegationState]:
     """The automations' delegation states in ``workspace`` (read-only)."""
+    import psycopg
+
     from empire_platform.automations import delegation_states
     from empire_platform.devdb import default_cluster
-
-    import psycopg
 
     cluster = default_cluster()
     try:
