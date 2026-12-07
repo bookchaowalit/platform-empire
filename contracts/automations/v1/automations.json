@@ -730,7 +730,7 @@
       "writers": [
         "bookchaowalit/life-checkin-worker:src/worker.ts"
       ],
-      "does": "the 21:30 Telegram check-in (Cloudflare Worker solo-empire-checkin): writes the owner's reply as health metrics, time logs and a daily journal entry; no update, delete or other cells; the :read scopes are needed only so an idempotent replay of a create (Telegram retry) returns the stored record instead of 403",
+      "does": "the 21:30 Telegram check-in (Cloudflare Worker solo-empire-checkin): writes the owner's reply as health metrics, time logs and a daily journal entry; no update, delete or other cells; the :read scopes let an idempotent replay of a create (Telegram retry) return the stored record instead of 403, and since 2026-12-08 health.health-metric:read also reads about 30 days of health metrics for the AI health summary (SPEC-004, after each Apple Health ingest and on the Telegram /health command)",
       "scopes": [
         "diary.journal-entry:read",
         "diary.journal-entry:write",
