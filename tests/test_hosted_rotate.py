@@ -140,7 +140,11 @@ def test_contract_loads_for_both_rotations():
     providers = {t.provider for t in hosted}
     assert providers == {"railway", "vercel", "cloudflare", "infisical"}
     vercel = {t.automation: t.project for t in hosted if t.provider == "vercel"}
-    assert vercel == {"solo-web": "owner-web", "accounts-web": "accounts-web"}
+    assert vercel == {
+        "solo-web": "owner-web",
+        "accounts-web": "accounts-web",
+        "content-web": "solo-empire-content-frontend",
+    }
     legacy, _ = rotate.load_targets()
     assert {t.provider for t in legacy} == {"railway", "vercel"}
 

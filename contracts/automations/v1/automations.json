@@ -834,6 +834,17 @@
       ]
     },
     {
+      "id": "content-web",
+      "writers": [
+        "bookchaowalit/solo-empire-content-frontend:lib/campaigns.ts"
+      ],
+      "does": "serves the Content web app (owner-only) through solo-empire-content-api: lists, creates and edits marketing campaigns",
+      "scopes": [
+        "content.campaign:read",
+        "content.campaign:write"
+      ]
+    },
+    {
       "id": "operating-publisher",
       "writers": [
         "bookchaowalit/life-operating-cycles-api:src/cellkit/server.py"

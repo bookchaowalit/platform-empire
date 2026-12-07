@@ -61,7 +61,7 @@ Sources: `src/empire_platform/backlog_sync.py` (`GITHUB_API`, `SENTRY_API`), `sr
 | Caller | ผ่านอะไร | แหล่ง |
 |---|---|---|
 | Domain cells (`life-*`, `finance-*`, `platform-*-api`) | `/v1/authz/decide`, `/v1/executions*`, `/v1/graph/events`, JWKS | `routes.py` docstring, `deployments.json` (Railway targets ของ life cells) |
-| `life-dashboard-web` / owner-web, `accounts-web` (Vercel) | Tasks API ด้วย automation `solo-web`, `accounts-web` | `deployments.json` |
+| `life-dashboard-web` / owner-web, `accounts-web`, `solo-empire-content-frontend` (Vercel) | Tasks API ด้วย automation `solo-web`, `accounts-web`; Content API ด้วย `content-web` | `deployments.json` |
 | Tool hub `solo-empire-mcp-remote` (Cloudflare) | Tasks API ด้วย `owner-mcp` | `deployments.json`, `docs/runbooks/remote-mcp.md` |
 | Evening check-in Worker `solo-empire-checkin` | token `evening-checkin` (เขียน cell อื่น ไม่ใช่ tasks) | `deployments.json` |
 | `gateway.bookchaowalit.com/v1/empire-platform/...` | proxy ไป tasks-api, ตรวจ RS256 ด้วย JWKS นี้ | ops record: api-gateway-edge (2026-11-03) |

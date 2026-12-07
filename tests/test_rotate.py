@@ -77,6 +77,7 @@ def test_deployments_file_is_valid_and_covers_known_automations():
         "recurring-gen",
         "solo-web",
         "accounts-web",
+        "content-web",
     } <= names
     registry = json.loads(
         (rotate.REPO_ROOT / "contracts/automations/v1/automations.json").read_text()
