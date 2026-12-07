@@ -12,7 +12,7 @@ from fastapi.testclient import TestClient
 from tasks_api.app import create_app
 from tasks_api.auth import TokenVerifier
 
-from empire_platform.automations import load_registry, provision
+from empire_platform.automations import delegation_states, load_registry, provision
 from empire_platform.devtoken import key_pair, mint
 from empire_platform.permissions import CELL_OWNERS
 
@@ -280,6 +280,34 @@ def test_provisioning_is_idempotent_and_follows_scope_changes(cluster, env):
             (third["sales-pipeline"].identity,),
         ).fetchone()[0]
     assert active == 1
+
+
+def test_delegation_states_say_what_provisioning_would_do(cluster):
+    with cluster.connect("platform_api") as conn:
+        ws = create_workspace(
+            conn,
+            f"states-{uuid.uuid4().hex[:8]}",
+            [p for perms in CELL_OWNERS.values() for p in perms],
+        )
+        conn.commit()
+    before = delegation_states(cluster, ws.id)
+    assert before["sales-pipeline"].delegation is None
+    assert not before["sales-pipeline"].kept
+    provisioned = {i.automation: i for i in provision(cluster, ws.id)}
+    states = delegation_states(cluster, ws.id)
+    for name, item in provisioned.items():
+        assert states[name].delegation == item.delegation
+        assert states[name].kept
+    narrowed = copy.deepcopy(REGISTRY)
+    next(a for a in narrowed["automations"] if a["id"] == "sales-pipeline")[
+        "scopes"
+    ] = ["tasks.task:read"]
+    changed = delegation_states(cluster, ws.id, narrowed)
+    assert not changed["sales-pipeline"].kept
+    assert changed["decision-review"].kept
+    # Reading the states changed nothing: provisioning still keeps every delegation.
+    again = {i.automation: i for i in provision(cluster, ws.id)}
+    assert all(not i.renewed for i in again.values())
 
 
 def test_provision_only_touches_the_named_automations(cluster):
