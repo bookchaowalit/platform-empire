@@ -726,6 +726,7 @@ def create_app(
                 ready = probe.fetchone() == (True,)
                 if ready:
                     # Check the task projection and grants without a tenant or row scan.
+                    # nosemgrep: python.sqlalchemy.security.sqlalchemy-execute-raw-query.sqlalchemy-execute-raw-query -- TASK_FIELDS is a module constant column list; the LIMIT 0 probe binds no values
                     probe.execute(
                         sql.SQL("SELECT {} FROM tasks.tasks LIMIT 0").format(
                             sql.SQL(TASK_FIELDS)
