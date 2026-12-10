@@ -164,9 +164,17 @@ class ExternalIdentity(BaseModel):
     external_id: str = Field(min_length=1, max_length=200)
 
 
+class TaskRef(BaseModel):
+    """What a writer without tasks.task:read on the task gets back."""
+
+    id: uuid.UUID
+    version: int
+
+
 class UpsertResult(BaseModel):
     outcome: Literal["created", "updated", "unchanged"]
-    task: "Task"
+    # The full task only for a caller that may also read it; otherwise its id and version.
+    task: "Task | TaskRef"
 
 
 class ReminderResult(BaseModel):
@@ -561,6 +569,19 @@ def create_app(
             status_code=status,
             detail={"error": decision.decision, "reason": decision.reason},
         )
+
+    def may_read(caller: Principal, task_id: uuid.UUID) -> bool:
+        """Recorded tasks.task:read decision that never raises; any failure is a no."""
+        request = request_for(caller, "tasks.task:read", str(task_id))
+        if caller.scopes is not None and request.action not in caller.scopes:
+            return False
+        try:
+            with bound(caller) as conn:
+                decision = authorize(conn, request)
+                conn.commit()
+        except (psycopg.Error, HTTPException):
+            return False
+        return decision.allowed
 
     def load(
         conn: psycopg.Connection[DictRow], task_id: uuid.UUID, *, lock: bool = False
@@ -1209,7 +1230,10 @@ def create_app(
         )
         precheck(caller, request, not_found=False)
         given = body.model_dump(exclude_unset=True)
-        with acting(caller, request, None) as (conn, execution):
+
+        def write(
+            conn: psycopg.Connection[DictRow], execution: uuid.UUID
+        ) -> tuple[Literal["created", "updated", "unchanged"], DictRow]:
             values = body.model_dump()
             if values["status"] == "done":
                 values["completed_at"] = datetime.now().astimezone()
@@ -1235,7 +1259,7 @@ def create_app(
                     )
                 emit(conn, caller, execution, "created", row["id"], None, row)
                 response.status_code = 201
-                return UpsertResult(outcome="created", task=to_task(row))
+                return "created", row
             # Not guaranteed: a task hard-deleted between the conflict above and this
             # SELECT leaves None here (a 500). The cast keeps that behaviour as is.
             before = cast(
@@ -1252,7 +1276,7 @@ def create_app(
                 )
             changes = {k: v for k, v in given.items() if before.get(k) != v}
             if not changes:
-                return UpsertResult(outcome="unchanged", task=to_task(before))
+                return "unchanged", before
             if changes.get("status") == "done":
                 changes["completed_at"] = (
                     before["completed_at"] or datetime.now().astimezone()
@@ -1269,7 +1293,17 @@ def create_app(
             ).fetchone()
             assert after is not None  # the row `before` locked FOR UPDATE above
             emit(conn, caller, execution, "updated", after["id"], before, after)
-            return UpsertResult(outcome="updated", task=to_task(after))
+            return "updated", after
+
+        with acting(caller, request, None) as (conn, execution):
+            outcome, row = write(conn, execution)
+        # Committed. The write scope alone never returns the task's content: an existing
+        # task may be one the caller cannot read. A failed read check gives the small answer.
+        if may_read(caller, row["id"]):
+            return UpsertResult(outcome=outcome, task=to_task(row))
+        return UpsertResult(
+            outcome=outcome, task=TaskRef(id=row["id"], version=row["version"])
+        )
 
     @app.post(
         "/v1/tasks/{task_id}/archive",

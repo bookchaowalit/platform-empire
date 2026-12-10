@@ -71,9 +71,12 @@ def build_world(conn) -> dict[str, uuid.UUID]:
         use_workspace(conn, ws.id)
         names[name] = new_id(conn)
         decided = spec["decision"] != "pending"
+        unbound = spec.get("unbound", False)
         conn.execute(
-            "INSERT INTO platform.approvals (id, workspace_id, requested_action, approver_identity_id, decision, decided_at)"
-            " VALUES (%s, %s, %s, %s, %s, CASE WHEN %s THEN now() END)",
+            "INSERT INTO platform.approvals (id, workspace_id, requested_action, approver_identity_id, decision,"
+            " decided_at, requester_identity_id, resource_type, resource_id, expires_at, consumed_at)"
+            " VALUES (%s, %s, %s, %s, %s, CASE WHEN %s THEN now() END, %s, %s, %s,"
+            " now() + %s, CASE WHEN %s THEN now() END)",
             (
                 names[name],
                 ws.id,
@@ -81,6 +84,15 @@ def build_world(conn) -> dict[str, uuid.UUID]:
                 ws.owner if decided else None,
                 spec["decision"],
                 decided,
+                None if unbound else names[spec["requester"]],
+                None if unbound else "task",
+                None if unbound else spec["resource"],
+                None
+                if unbound
+                else timedelta(seconds=-1)
+                if spec.get("expired")
+                else timedelta(hours=1),
+                spec.get("consumed", False),
             ),
         )
     return names
@@ -94,7 +106,9 @@ def request_from(
         actor=names[spec["actor"]],
         workspace=names[spec["workspace"]],
         action=spec["action"],
-        resource=Resource("task", "*", names[spec["resource_workspace"]]),
+        resource=Resource(
+            "task", spec.get("resource", "task-1"), names[spec["resource_workspace"]]
+        ),
         channel=channel,
         delegation=names.get(spec.get("delegation", "")),
         on_behalf_of=names.get(spec.get("on_behalf_of", "")),
@@ -237,3 +251,33 @@ def test_revocation_waits_for_an_acting_transaction(cluster):
     worker.close()
     thread.join(timeout=10)
     assert revoked_at["t"] >= committed_at
+
+
+def test_an_approval_is_spent_once_by_the_acting_transaction(cluster):
+    names = committed_world(cluster)
+    case = next(c for c in SPEC["cases"] if c["name"] == "approved approval allows")
+    request = request_from(case, names)
+    # Unlocked prechecks never spend it, and an action that rolls back leaves it unspent.
+    with cluster.connect("platform_api") as conn:
+        use_workspace(conn, names["alpha"])
+        assert authorize(conn, request).allowed
+        assert authorize(conn, request).allowed
+        conn.commit()
+    with cluster.connect("platform_api") as conn:
+        use_workspace(conn, names["alpha"])
+        enforce(conn, request)
+        conn.rollback()
+    with cluster.connect("platform_api") as conn:
+        use_workspace(conn, names["alpha"])
+        assert enforce(conn, request).reason == "allowed_with_approval"
+        conn.commit()
+    # Spent: neither another action nor a precheck can use it again.
+    with cluster.connect("platform_api") as conn:
+        use_workspace(conn, names["alpha"])
+        decision = authorize(conn, request)
+        assert [decision.decision, decision.reason] == [
+            "require_approval",
+            "approval_required",
+        ]
+        with pytest.raises(AuthorizationDenied):
+            enforce(conn, request)

@@ -121,7 +121,10 @@ ledger rows `cash_reconciled`. It runs daily as the `stripe-reconciler` automati
 approval, channel, lock)` is the only place that decides. It denies by default,
 answers `resource_not_found` for other workspaces, follows delegation
 revocation and the grantor's live permissions, applies approval policies, and
-records every decision. Other languages call the same function; the contract
+records every decision. An approval (`platform.approvals`) counts only for the identity
+that requested it, its action and its exact resource, before `expires_at`, and once: the
+transaction that performs the action spends it (`consumed_at`, migration 0012). Other
+languages call the same function; the contract
 and its conformance cases live in `contracts/authz/v1/`.
 
 Writes check twice: an unlocked, recorded precheck, then `enforce` (with row

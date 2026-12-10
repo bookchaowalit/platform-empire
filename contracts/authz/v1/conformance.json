@@ -1,6 +1,6 @@
 {
   "contract": "urn:empire:contracts:authz:request:v1",
-  "description": "Every client of the policy decision point, in any language, must reproduce these decisions. Names stand for identities, workspaces, delegations, and approvals created from `world`.",
+  "description": "Every client of the policy decision point, in any language, must reproduce these decisions. Names stand for identities, workspaces, delegations, and approvals created from `world`. A request's resource is type task with id `resource` (default \"task-1\"). An approval counts only for its requester (actor), action and resource, before it expires and until a locked (enforcing) decision has spent it.",
   "world": {
     "workspaces": {
       "alpha": {"owner": "owner", "owner_permissions": ["tasks.task:read", "tasks.task:write", "tasks.task:delete"]},
@@ -20,10 +20,14 @@
       "alpha": [{"permission": "tasks.task:delete", "requires_approval": true}]
     },
     "approvals": {
-      "delete_approved": {"workspace": "alpha", "action": "tasks.task:delete", "decision": "approved"},
-      "delete_rejected": {"workspace": "alpha", "action": "tasks.task:delete", "decision": "rejected"},
-      "delete_pending": {"workspace": "alpha", "action": "tasks.task:delete", "decision": "pending"},
-      "write_approved": {"workspace": "alpha", "action": "tasks.task:write", "decision": "approved"}
+      "delete_approved": {"workspace": "alpha", "action": "tasks.task:delete", "decision": "approved", "requester": "owner", "resource": "task-1"},
+      "delete_rejected": {"workspace": "alpha", "action": "tasks.task:delete", "decision": "rejected", "requester": "owner", "resource": "task-1"},
+      "delete_pending": {"workspace": "alpha", "action": "tasks.task:delete", "decision": "pending", "requester": "owner", "resource": "task-1"},
+      "write_approved": {"workspace": "alpha", "action": "tasks.task:write", "decision": "approved", "requester": "owner", "resource": "task-1"},
+      "delete_approved_for_partner": {"workspace": "alpha", "action": "tasks.task:delete", "decision": "approved", "requester": "partner", "resource": "task-1"},
+      "delete_approved_expired": {"workspace": "alpha", "action": "tasks.task:delete", "decision": "approved", "requester": "owner", "resource": "task-1", "expired": true},
+      "delete_approved_consumed": {"workspace": "alpha", "action": "tasks.task:delete", "decision": "approved", "requester": "owner", "resource": "task-1", "consumed": true},
+      "delete_approved_unbound": {"workspace": "alpha", "action": "tasks.task:delete", "decision": "approved", "unbound": true}
     }
   },
   "cases": [
@@ -46,6 +50,11 @@
     {"name": "approved approval allows", "bound_to": "alpha", "request": {"actor": "owner", "workspace": "alpha", "action": "tasks.task:delete", "resource_workspace": "alpha", "approval": "delete_approved"}, "expect": ["allow", "allowed_with_approval"]},
     {"name": "rejected approval denies", "bound_to": "alpha", "request": {"actor": "owner", "workspace": "alpha", "action": "tasks.task:delete", "resource_workspace": "alpha", "approval": "delete_rejected"}, "expect": ["deny", "approval_rejected"]},
     {"name": "approval for a different action does not count", "bound_to": "alpha", "request": {"actor": "owner", "workspace": "alpha", "action": "tasks.task:delete", "resource_workspace": "alpha", "approval": "write_approved"}, "expect": ["require_approval", "approval_required"]},
+    {"name": "approval for a different record does not count", "bound_to": "alpha", "request": {"actor": "owner", "workspace": "alpha", "action": "tasks.task:delete", "resource_workspace": "alpha", "resource": "task-2", "approval": "delete_approved"}, "expect": ["require_approval", "approval_required"]},
+    {"name": "approval requested by someone else does not count", "bound_to": "alpha", "request": {"actor": "owner", "workspace": "alpha", "action": "tasks.task:delete", "resource_workspace": "alpha", "approval": "delete_approved_for_partner"}, "expect": ["require_approval", "approval_required"]},
+    {"name": "expired approval does not count", "bound_to": "alpha", "request": {"actor": "owner", "workspace": "alpha", "action": "tasks.task:delete", "resource_workspace": "alpha", "approval": "delete_approved_expired"}, "expect": ["require_approval", "approval_required"]},
+    {"name": "spent approval does not count", "bound_to": "alpha", "request": {"actor": "owner", "workspace": "alpha", "action": "tasks.task:delete", "resource_workspace": "alpha", "approval": "delete_approved_consumed"}, "expect": ["require_approval", "approval_required"]},
+    {"name": "approval bound to nothing does not count", "bound_to": "alpha", "request": {"actor": "owner", "workspace": "alpha", "action": "tasks.task:delete", "resource_workspace": "alpha", "approval": "delete_approved_unbound"}, "expect": ["require_approval", "approval_required"]},
     {"name": "agent with delegated delete still needs approval", "bound_to": "alpha", "request": {"actor": "coach", "workspace": "alpha", "action": "tasks.task:delete", "resource_workspace": "alpha", "delegation": "coach_delete", "on_behalf_of": "owner"}, "expect": ["require_approval", "approval_required"]}
   ]
 }

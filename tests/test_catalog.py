@@ -1262,8 +1262,10 @@ def test_admin_and_approval_policy(cluster):  # AC-20, AC-25
         approval = new_id(conn)
         conn.execute(
             "INSERT INTO platform.approvals (id, workspace_id, requested_action, approver_identity_id,"
-            " decision, decided_at) VALUES (%s, %s, 'catalog.concept:admin', %s, 'approved', now())",
-            (approval, ws.id, ws.owner),
+            " decision, decided_at, requester_identity_id, resource_type, resource_id, expires_at)"
+            " VALUES (%s, %s, 'catalog.concept:admin', %s, 'approved', now(), %s, 'catalog.concept', %s,"
+            " now() + interval '1 hour')",
+            (approval, ws.id, ws.owner, ws.owner, "domain/aa"),
         )
         conn.commit()
     assert code_of(
