@@ -33,6 +33,31 @@ uv pip install --python .venv/bin/python -e ".[dev]"
 .venv/bin/tasks-api            # http://127.0.0.1:3601, tokens from empire-dev-token
 ```
 
+Run the optional TaskStore HTTP contract tests with a local `platform-ops-cli` checkout.
+
+```bash
+SOLO_OPS_ROOT=/path/to/platform-ops-cli .venv/bin/python -m pytest -q tests/test_task_store_contract.py
+```
+
+### Tasks API probes
+
+`GET /health` reports process liveness. `GET /readyz` reports whether the Tasks
+database accepts a connection as `tasks_api` and can prepare the task read
+projection with that role's grants. The probe validates the projection with
+`LIMIT 0` in a read-only transaction outside workspace context. The
+server uses a five-second connection timeout per host, a one-second statement
+timeout, and a seven-second response deadline. Concurrent callers share one
+database probe per process, with results reused for one second. An exclusive
+schema lock that exceeds the statement timeout makes readiness fail until the
+lock clears. A ready response is HTTP 200 with
+`{"status":"ready"}`. An unavailable database, role, or schema produces HTTP
+503 with `{"status":"unavailable"}`. Both readiness responses use `no-store`.
+
+Use a staging database with the deployment's runtime role to verify the
+probe during cold start and schema changes before switching the Railway
+deployment check to `/readyz`. Use a separate authenticated smoke to verify
+authorization and a separate heartbeat to monitor the publisher.
+
 ## Recurring tasks
 
 `empire-recurring [--dry-run] [--until YYYY-MM-DD]` (`src/empire_platform/recurring.py`)

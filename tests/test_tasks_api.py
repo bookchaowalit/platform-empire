@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from threading import Event
 
 import jwt
 import psycopg
 import pytest
+import tasks_api.app as tasks_app
 from conftest import add_member, create_workspace, delegate, new_id, use_workspace
 from fastapi.testclient import TestClient
 from tasks_api.app import create_app
@@ -127,6 +130,191 @@ def create(client, headers, title="Register for the marathon", **extra):
 def superuser(cluster, query, params=()):
     with cluster.connect("postgres") as conn:
         return conn.execute(query, params).fetchall()
+
+
+def test_readiness_checks_tasks_schema_as_runtime_role(client):
+    response = client.get("/readyz")
+    assert response.status_code == 200
+    assert response.json() == {"status": "ready"}
+    assert response.headers["cache-control"] == "no-store"
+
+
+def test_readiness_refuses_database_without_tasks_schema(cluster, keys):
+    def connect():
+        return cluster.connect("tasks_api", "postgres")
+
+    with connect() as conn:
+        assert conn.execute("SELECT current_user").fetchone() == ("tasks_api",)
+    with TestClient(create_app(connect, TokenVerifier(keys[1], ISSUER))) as http:
+        response = http.get("/readyz")
+        assert response.status_code == 503
+        assert response.json() == {"status": "unavailable"}
+        assert response.headers["cache-control"] == "no-store"
+        assert http.get("/health").json() == {"status": "ok"}
+
+
+def test_readiness_refuses_missing_runtime_read_permission(
+    client, cluster, monkeypatch
+):
+    monkeypatch.setattr(tasks_app, "READINESS_CACHE_SECONDS", 0, raising=False)
+    with cluster.connect("postgres", autocommit=True) as admin:
+        admin.execute("REVOKE SELECT ON tasks.tasks FROM tasks_api")
+        try:
+            assert client.get("/readyz").status_code == 503
+            assert client.get("/health").status_code == 200
+        finally:
+            admin.execute("GRANT SELECT ON tasks.tasks TO tasks_api")
+    assert client.get("/readyz").status_code == 200
+
+
+def test_readiness_times_out_on_schema_lock_and_recovers(client, cluster, monkeypatch):
+    monkeypatch.setattr(tasks_app, "READINESS_CACHE_SECONDS", 0, raising=False)
+    with cluster.connect("postgres") as admin:
+        admin.execute("LOCK TABLE tasks.tasks IN ACCESS EXCLUSIVE MODE")
+        start = time.monotonic()
+        try:
+            assert client.get("/readyz").status_code == 503
+            assert time.monotonic() - start < 3
+            assert client.get("/health").status_code == 200
+        finally:
+            admin.rollback()
+    assert client.get("/readyz").status_code == 200
+
+
+@pytest.mark.parametrize("error", [psycopg.OperationalError, SystemExit])
+def test_database_outage_keeps_process_alive(keys, error):
+    def unreachable():
+        raise error("database details are internal")
+
+    with TestClient(create_app(unreachable, TokenVerifier(keys[1], ISSUER))) as http:
+        assert http.get("/health").status_code == 200
+        response = http.get("/readyz")
+        assert response.status_code == 503
+        assert response.json() == {"status": "unavailable"}
+
+
+def test_readiness_refuses_a_database_owner_connection(cluster, keys):
+    app = create_app(
+        lambda: cluster.connect("postgres"), TokenVerifier(keys[1], ISSUER)
+    )
+    with TestClient(app) as http:
+        assert http.get("/readyz").status_code == 503
+
+
+def test_readiness_caches_and_redacts_unexpected_connection_failures(keys, caplog):
+    calls = 0
+
+    def fail_connect():
+        nonlocal calls
+        calls += 1
+        raise TypeError("database details are internal")
+
+    with TestClient(create_app(fail_connect, TokenVerifier(keys[1], ISSUER))) as http:
+        for _ in range(2):
+            response = http.get("/readyz")
+            assert response.status_code == 503
+            assert response.json() == {"status": "unavailable"}
+            assert response.headers["cache-control"] == "no-store"
+    assert calls == 1
+    assert "TypeError" in caplog.text
+    assert "database details are internal" not in caplog.text
+
+
+def test_readiness_deadline_keeps_one_probe_and_reuses_its_result(
+    cluster, keys, monkeypatch
+):
+    monkeypatch.setattr(tasks_app, "READINESS_RESPONSE_SECONDS", 0.1, raising=False)
+    probe_started = Event()
+    release_probe = Event()
+    connections = 0
+
+    def connect_for_probe():
+        nonlocal connections
+        connections += 1
+        probe_started.set()
+        assert release_probe.wait(5)
+        return cluster.connect("tasks_api")
+
+    app = create_app(
+        lambda: cluster.connect("tasks_api"),
+        TokenVerifier(keys[1], ISSUER),
+        readiness_connect=connect_for_probe,
+    )
+    with TestClient(app) as http, ThreadPoolExecutor(max_workers=2) as callers:
+        first = callers.submit(http.get, "/readyz")
+        assert probe_started.wait(2)
+        try:
+            second = callers.submit(http.get, "/readyz")
+            assert http.get("/health").status_code == 200
+            assert first.result(timeout=2).status_code == 503
+            assert second.result(timeout=2).status_code == 503
+            assert connections == 1
+        finally:
+            release_probe.set()
+        monkeypatch.setattr(tasks_app, "READINESS_RESPONSE_SECONDS", 3, raising=False)
+        assert http.get("/readyz").status_code == 200
+        assert http.get("/readyz").status_code == 200
+        assert connections == 1
+
+
+def test_grouped_stats_use_one_snapshot_with_concurrent_write(
+    client, cluster, keys, token
+):
+    with cluster.connect("platform_api") as conn:
+        workspace = create_workspace(
+            conn, f"stats-{uuid.uuid4().hex[:8]}", list(TASKS_OWNER)
+        )
+    owner = token(workspace.owner, workspace.id)
+    project = "stats-snapshot"
+    create(client, owner, title="First task", project=project)
+    aggregates = []
+
+    class InterleavedConnection(psycopg.Connection):
+        def execute(self, query, params=None, **kwargs):
+            cursor = super().execute(query, params, **kwargs)
+            if isinstance(query, str) and "count(*) AS n FROM tasks.tasks" in query:
+                aggregates.append(query)
+                if len(aggregates) == 1:
+                    # Commit from another API connection once the first aggregate has read its snapshot.
+                    create(
+                        client,
+                        owner,
+                        title="Later task",
+                        project=project,
+                        category="later",
+                    )
+            return cursor
+
+    _, public_pem = keys
+    racing_client = TestClient(
+        create_app(
+            lambda: InterleavedConnection.connect(cluster.conninfo("tasks_api")),
+            TokenVerifier(public_pem, ISSUER),
+        )
+    )
+    stats = racing_client.get(
+        "/v1/tasks/stats",
+        params={"project": project, "group_by": "category"},
+        headers=owner,
+    )
+    assert stats.status_code == 200, stats.text
+    result = stats.json()
+    assert result["total"] == sum(group["count"] for group in result["groups"])
+    assert result == {"total": 1, "groups": [{"key": None, "count": 1}]}
+    assert len(aggregates) == 1
+
+    count_only = client.get(
+        "/v1/tasks/stats", params={"project": project}, headers=owner
+    )
+    assert count_only.status_code == 200, count_only.text
+    assert count_only.json() == {"total": 2, "groups": []}
+    empty = client.get(
+        "/v1/tasks/stats",
+        params={"project": f"{project}-empty", "group_by": "category"},
+        headers=owner,
+    )
+    assert empty.status_code == 200, empty.text
+    assert empty.json() == {"total": 0, "groups": []}
 
 
 # --- human owner ---------------------------------------------------------------

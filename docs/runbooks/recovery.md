@@ -13,10 +13,10 @@ deleting provider branches. Historical SQLite cutover is recorded in
 |---|---|---|
 | Recovery mechanism | Synthetic local PostgreSQL custom-format dump/restore drill below | Neon isolated-branch restore with actual project/branch metadata |
 | RPO target | Not set by this runbook | Owner-approved maximum acceptable data loss |
-| Measured RPO | Local snapshot: acceptance requires zero missing rows against the committed synthetic snapshot | Hosted incident time minus recovered commit/time boundary; reconcile approved missing transactions |
+| Measured RPO | Local rehearsal compares the recovered snapshot and proves which acknowledged writes fell after it | Hosted incident time minus recovered commit/time boundary and reconciliation of approved missing transactions |
 | RTO target | Not set by this runbook | Owner-approved service restoration deadline |
-| Measured RTO | Drill emits dump/restore and acceptance seconds; excludes detection, approval, deployment and traffic switch | Hosted drill timeline plus an explicitly approved production restoration timeline |
-| Retention/PIT window | Unknown; no current Neon plan/window was checked | Read-only provider metadata: earliest/latest recoverable time, retention setting, snapshot branch existence and access |
+| Measured RTO | Local timer covers new-cluster provisioning, restore and the first authenticated Tasks read | Hosted drill timeline including detection, approvals, deployment, network checks and any authorized traffic switch |
+| Retention/PIT window | Neon API reported six hours of configured history for `empire-platform` on 2026-12-03 | Earliest and latest recoverable points for the intended branch, provider limits, and snapshot access |
 
 Do not turn local timings into a production RTO promise. A historical
 `cutover-after-import-*` entry is not proof of a currently recoverable snapshot.
@@ -41,18 +41,21 @@ or installs are involved. Missing binaries/dependencies are an unavailable
 prerequisite, never a passing restore.
 
 The drill creates synthetic workspaces, identities, delegations, tasks, a graph
-relation, audit/authorization records and a pending outbox event through the
-existing test fixtures/APIs. It takes a real `pg_dump --format=custom`, then
-runs `pg_restore --exit-on-error` into a unique empty database. Runtime roles
-already exist in the isolated cluster: this does not prove cross-cluster role
-provisioning or Neon role portability.
+relation, audit and authorization records, and a pending outbox event. It takes
+a `pg_dump --format=custom` with fixture writes paused. The source then
+acknowledges a task update and a new task outside the snapshot. The test starts
+a separate, empty PostgreSQL cluster on its own private Unix socket, provisions
+roles with the repository bootstrap, and runs `pg_restore --exit-on-error` into
+a unique destination database. It compares the PostgreSQL system identifiers to
+verify cluster isolation. Hosted role provisioning and portability require a
+hosted drill.
 
 The dump is created exclusively with mode `0600` in a `0700` temporary test
 directory, outside tracked files. Connection parameters go through a minimal
 subprocess environment; no password or connection URL is accepted. Tool failures
 expose only exit code and a bounded error category. Existing dump paths and
-database names are refused. The target is dropped only after the test created
-it; the session fixture removes its disposable cluster. Pytest can retain
+database names are refused. Restore errors remove only the new database created
+by the test. The fixtures stop and remove both disposable clusters. Pytest can retain
 synthetic dump artifacts under its temporary directory; apply the operator's
 temporary-file retention policy there. Do not use this test helper for live backups.
 
@@ -60,7 +63,12 @@ Acceptance requires all of these to pass:
 
 - Every row in `platform`, `tasks`, `graph` and `public.schema_migrations`
   equals the snapshot, including audit, delegations, decision records and
-  migration checksums. The source remains unchanged by restore validation.
+  migration checksums. The comparison runs before API reads write their audit
+  records. The source remains unchanged by restore validation.
+- The authenticated Tasks API reads the recovered task and its saved version.
+  The two acknowledged changes after the snapshot are outside the recovery
+  point. The recovered version predates the later update, and the task created
+  after the snapshot is absent.
 - Forced RLS survives on workspace tables; runtime API roles have no elevated
   attributes. Cross-workspace/no-workspace reads reveal nothing, the API denies
   other-workspace access, read-only delegated writes fail, and delegation
@@ -72,11 +80,21 @@ Acceptance requires all of these to pass:
 - Safety regressions refuse a non-fixture endpoint, an existing dump and an
   existing database without changing its sentinel data.
 
-Output is aggregate JSON: `scope=local_synthetic`, `restore_seconds` (includes
-dump and restore), `restore_and_acceptance_seconds`, `dump_bytes`,
-`tables_compared`, `published_after_restore`, `snapshot_data_loss_rows`.
-The pytest result is the acceptance gate. Record measured output from the run;
-never substitute a mock success or a historical test name.
+Output is aggregate JSON with `scope=local_synthetic`.
+
+| Evidence field | Local measurement |
+|---|---|
+| `restore_seconds` | Time to dump, create the destination database, and restore the archive |
+| `restore_and_acceptance_seconds` | Dump time plus the interval from the simulated incident through all acceptance checks |
+| `recovery_database_ready_seconds` | Simulated incident to restore completion, including new-cluster startup and role provisioning |
+| `recovery_api_read_seconds` | Simulated incident to the first authenticated read of the expected task version through the in-process API |
+| `synthetic_ack_gap_seconds` | Acknowledgement of the recovered task version to the simulated incident after the two later writes |
+| `acknowledged_post_snapshot_writes_outside_recovery` | Source API writes acknowledged after the archive that the acceptance checks establish are outside the restored point |
+| `snapshot_data_loss_rows` | Missing rows relative to the archive's expected snapshot |
+
+The output also records `dump_bytes`, `tables_compared`,
+`published_after_restore`, and `separate_destination_cluster`. The pytest
+result is the acceptance gate. Record the measured output from the run.
 
 ## Hosted isolated-branch drill (not yet verified)
 
