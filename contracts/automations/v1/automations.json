@@ -1072,6 +1072,17 @@
       ]
     },
     {
+      "id": "suanklang-leads",
+      "writers": [
+        "bookchaowalit/realestate-juristic-web:app/demo.py"
+      ],
+      "does": "queues a show request from the Suanklang demo site (/contact) as a sales_lead notification for the owner",
+      "scopes": [
+        "notifications.notification:read",
+        "notifications.notification:write"
+      ]
+    },
+    {
       "id": "owner-mcp",
       "writers": [
         "each cell repository src/cellkit/mcp.py (<cell>-mcp)",
