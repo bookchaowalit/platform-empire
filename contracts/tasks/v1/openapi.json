@@ -2352,6 +2352,26 @@
         "title": "TaskList",
         "type": "object"
       },
+      "TaskRef": {
+        "description": "What a writer without tasks.task:read on the task gets back.",
+        "properties": {
+          "id": {
+            "format": "uuid",
+            "title": "Id",
+            "type": "string"
+          },
+          "version": {
+            "title": "Version",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "version"
+        ],
+        "title": "TaskRef",
+        "type": "object"
+      },
       "TaskStats": {
         "properties": {
           "groups": {
@@ -2778,7 +2798,15 @@
             "type": "string"
           },
           "task": {
-            "$ref": "#/components/schemas/Task"
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Task"
+              },
+              {
+                "$ref": "#/components/schemas/TaskRef"
+              }
+            ],
+            "title": "Task"
           }
         },
         "required": [

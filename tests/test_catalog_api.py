@@ -247,8 +247,10 @@ def test_approval_required_is_409_and_recorded(cluster, client, auth, ws):  # AC
         approval = new_id(conn)
         conn.execute(
             "INSERT INTO platform.approvals (id, workspace_id, requested_action, approver_identity_id,"
-            " decision, decided_at) VALUES (%s, %s, 'catalog.concept:admin', %s, 'approved', now())",
-            (approval, ws.id, ws.owner),
+            " decision, decided_at, requester_identity_id, resource_type, resource_id, expires_at)"
+            " VALUES (%s, %s, 'catalog.concept:admin', %s, 'approved', now(), %s, 'catalog.concept', %s,"
+            " now() + interval '1 hour')",
+            (approval, ws.id, ws.owner, ws.owner, "domain/aesthetics-rest"),
         )
         conn.commit()
     owner = auth(ws.owner, ws.id)
@@ -639,8 +641,10 @@ def test_approval_used_by_the_decision_is_recorded(cluster, client, auth, ws):
         approval = new_id(conn)
         conn.execute(
             "INSERT INTO platform.approvals (id, workspace_id, requested_action, approver_identity_id,"
-            " decision, decided_at) VALUES (%s, %s, 'catalog.concept:write', %s, 'approved', now())",
-            (approval, ws.id, ws.owner),
+            " decision, decided_at, requester_identity_id, resource_type, resource_id, expires_at)"
+            " VALUES (%s, %s, 'catalog.concept:write', %s, 'approved', now(), %s, 'catalog.concept', %s,"
+            " now() + interval '1 hour')",
+            (approval, ws.id, ws.owner, ws.owner, "value/calm"),
         )
         conn.commit()
     made = client.post(

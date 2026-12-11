@@ -198,18 +198,65 @@ def test_owner_lifecycle_with_outbox_and_audit(client, token, world, cluster):
     assert executions == [(world.owner, world.owner, world.owner, "succeeded")]
 
 
-def test_delete_needs_an_approval(client, token, world):
+def approve_delete(cluster, world, task_id, requester) -> uuid.UUID:
+    """An approved deletion of one task, for one requester, valid for an hour."""
+    with cluster.connect("platform_api") as conn:
+        use_workspace(conn, world.alpha)
+        approval = new_id(conn)
+        conn.execute(
+            "INSERT INTO platform.approvals (id, workspace_id, requested_action, approver_identity_id,"
+            " decision, decided_at, requester_identity_id, resource_type, resource_id, expires_at)"
+            " VALUES (%s, %s, 'tasks.task:delete', %s, 'approved', now(), %s, 'task', %s,"
+            " now() + interval '1 hour')",
+            (approval, world.alpha, world.owner, requester, str(task_id)),
+        )
+        conn.commit()
+    return approval
+
+
+def test_delete_needs_an_approval(client, token, world, cluster):
     owner = token(world.owner, world.alpha)
     task = create(client, owner, title="Old plan")
+    other = create(client, owner, title="Keep this one")
     blocked = client.delete(f"/v1/tasks/{task['id']}", headers=owner)
     assert blocked.status_code == 409
     assert blocked.json()["detail"]["reason"] == "approval_required"
-    approved = client.delete(
+    # An approval bound to no requester or record (made before 0012) counts for nothing.
+    unbound = client.delete(
         f"/v1/tasks/{task['id']}",
         headers={**owner, "X-Empire-Approval": str(world.delete_approved)},
     )
+    assert unbound.status_code == 409
+    approval = approve_delete(cluster, world, task["id"], world.owner)
+    elsewhere = client.delete(
+        f"/v1/tasks/{other['id']}",
+        headers={**owner, "X-Empire-Approval": str(approval)},
+    )
+    assert elsewhere.status_code == 409
+    approved = client.delete(
+        f"/v1/tasks/{task['id']}",
+        headers={**owner, "X-Empire-Approval": str(approval)},
+    )
     assert approved.status_code == 204
     assert client.get(f"/v1/tasks/{task['id']}", headers=owner).status_code == 404
+    # Spent with the deletion.
+    assert superuser(
+        cluster,
+        "SELECT consumed_at IS NOT NULL FROM platform.approvals WHERE id = %s",
+        (approval,),
+    ) == [(True,)]
+
+
+def test_a_delete_approval_is_bound_to_its_requester(client, token, world, cluster):
+    owner = token(world.owner, world.alpha)
+    task = create(client, owner, title="Not yours to delete")
+    approval = approve_delete(cluster, world, task["id"], world.partner)
+    refused = client.delete(
+        f"/v1/tasks/{task['id']}",
+        headers={**owner, "X-Empire-Approval": str(approval)},
+    )
+    assert refused.status_code == 409
+    assert client.get(f"/v1/tasks/{task['id']}", headers=owner).status_code == 200
 
 
 @pytest.mark.parametrize("delegated", [False, True])
@@ -735,3 +782,64 @@ def test_delegation_revoked_after_precheck_is_refused(
         )[0][0]
         == 0
     )
+
+
+@pytest.mark.parametrize("narrowed", ["token_scope", "delegation"])
+def test_external_upsert_gives_write_only_callers_no_task_content(
+    client, token, cluster, keys, race, narrowed
+):
+    ws, agent, delegation = race
+    owner = token(ws.owner, ws.id)
+    key = f"/v1/tasks/external/probe/{uuid.uuid4().hex[:8]}"
+    secret = {"title": "Private plan", "description": "do not leak"}
+    made = client.put(key, json=secret, headers=owner)
+    assert made.status_code == 201
+    full = made.json()["task"]
+    assert full["description"] == "do not leak"
+    if narrowed == "token_scope":
+        private_pem, public_pem = keys
+        claims = jwt.decode(
+            owner["Authorization"].removeprefix("Bearer "),
+            public_pem,
+            algorithms=["RS256"],
+            audience="tasks-api",
+            issuer=ISSUER,
+        )
+        claims["scope"] = "tasks.task:write"
+        writer = {
+            "Authorization": f"Bearer {jwt.encode(claims, private_pem, algorithm='RS256')}"
+        }
+    else:
+        with cluster.connect("platform_api") as conn:
+            use_workspace(conn, ws.id)
+            conn.execute(
+                "UPDATE platform.delegations SET scopes = ARRAY['tasks.task:write']::platform.permission[]"
+                " WHERE id = %s",
+                (delegation,),
+            )
+            conn.commit()
+        writer = token(agent, ws.id, delegation=delegation, obo=ws.owner)
+    unchanged = client.put(key, json={"title": "Private plan"}, headers=writer)
+    assert unchanged.status_code == 200
+    assert unchanged.json() == {
+        "outcome": "unchanged",
+        "task": {"id": full["id"], "version": full["version"]},
+    }
+    updated = client.put(
+        key, json={"title": "Private plan", "priority": 1}, headers=writer
+    )
+    assert updated.status_code == 200
+    assert updated.json() == {
+        "outcome": "updated",
+        "task": {"id": full["id"], "version": full["version"] + 1},
+    }
+    created = client.put(
+        f"/v1/tasks/external/probe/{uuid.uuid4().hex[:8]}",
+        json={"title": "New"},
+        headers=writer,
+    )
+    assert created.status_code == 201
+    assert set(created.json()["task"]) == {"id", "version"}
+    # A caller that may read the task still gets all of it.
+    again = client.put(key, json={"title": "Private plan"}, headers=owner).json()
+    assert again["task"]["description"] == "do not leak"
