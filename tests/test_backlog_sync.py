@@ -1301,3 +1301,18 @@ def test_notify_sentry_caps_new_alerts_and_stops_on_missing_scope(monkeypatch):
     counts = sync.notify_sentry(env, items, TODAY)
     assert counts == {"queued": 0, "existing": 0, "failed": 1, "deferred": 0}
     assert len(sent) == 1
+
+
+def test_notify_sentry_stops_at_the_first_outage_error(monkeypatch):
+    calls = []
+
+    def post(url, **kwargs):
+        calls.append(url)
+        raise httpx.ReadTimeout("slow", request=httpx.Request("POST", url))
+
+    monkeypatch.setattr(sync.httpx, "post", post)
+    items = [recent(id=str(n)) for n in range(5)]
+    env = {"EMPIRE_NOTIFICATIONS_API": "https://n.example", "BACKLOG_SYNC_TOKEN": "t"}
+    counts = sync.notify_sentry(env, items, TODAY)
+    assert counts["failed"] == 1
+    assert len(calls) == 1

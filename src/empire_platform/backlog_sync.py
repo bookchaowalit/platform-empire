@@ -840,8 +840,11 @@ def notify_sentry(
                     }
                 )
             )
-            if status in (401, 403):
-                break  # the token lacks the scope (before rotation): try again next run
+            if status is None or status in (401, 403) or status >= 500:
+                # Unreachable, slow or failing, or the token lacks the scope (before the
+                # rotation): stop here so an outage never eats the run's time budget.
+                # The dedupe key makes the next run try again.
+                break
     return counts
 
 
@@ -1253,6 +1256,7 @@ def main(argv: list[str] | None = None, env: Mapping[str, str] | None = None) ->
         apply(items, api, report, dry_run=args.dry_run)
         if not args.dry_run and (counts := notify_sentry(env, items)):
             print(json.dumps({"event": "backlog.notify", **counts}))
+            report.counts["notify_failed"] = counts["failed"]
     finally:
         github_clients = list({id(c): c for c in (gh or {}).values()}.values())
         for client in (*github_clients, app_client, sentry, tasks):
@@ -1268,6 +1272,8 @@ def main(argv: list[str] | None = None, env: Mapping[str, str] | None = None) ->
         detail = f"errors={report.counts['errors']}"
         if report.counts["rate_limited"]:
             detail += f" rate_limited={report.counts['rate_limited']}"
+        if report.counts.get("notify_failed"):
+            detail += f" notify_failed={report.counts['notify_failed']}"
         heartbeat(env, ok, detail)
     return 0 if ok else 1
 
