@@ -1234,3 +1234,85 @@ def test_code_search_waits_out_a_rate_limit_too(monkeypatch):
     assert slept == [3.0]
     assert len(searches) == len(sync.FILE_KINDS) + 1
     assert report.counts["errors"] == report.counts["rate_limited"] == 0
+
+
+# --- new Sentry issues reach the owner -----------------------------------------------
+
+TODAY = sync.date(2026, 12, 17)
+
+
+def recent(**extra):
+    return sync.sentry_item({**SENTRY, "firstSeen": "2026-12-16T03:00:00Z", **extra})
+
+
+def test_sentry_alerts_one_per_recent_issue_and_never_the_message():
+    old = sync.sentry_item({**SENTRY, "id": "1", "firstSeen": "2026-11-01T00:00:00Z"})
+    items = [recent(), recent(), old, sync.github_item(issue(7))]
+    bodies = sync.sentry_alerts(items, TODAY)
+    assert len(bodies) == 1
+    body = bodies[0]
+    assert body["dedupe_key"] == "sentry-issue:" + recent().key
+    assert body["severity"] == "warning"
+    assert SENTRY["permalink"] in body["message"]
+    assert "someone@example.com" not in json.dumps(body)
+    assert "_capture" not in json.dumps(body)  # no culprit location
+    assert body["title"] == "Sentry: devtools-awesome-atlas: ValueError"
+    assert (
+        sync.sentry_alerts([recent(level="fatal")], TODAY)[0]["severity"] == "critical"
+    )
+
+
+def test_notify_sentry_is_off_without_https_config():
+    assert sync.notify_sentry({}, [recent()], TODAY) is None
+    env = {"EMPIRE_NOTIFICATIONS_API": "http://x", "BACKLOG_SYNC_TOKEN": "t"}
+    assert sync.notify_sentry(env, [recent()], TODAY) is None
+
+
+def test_notify_sentry_caps_new_alerts_and_stops_on_missing_scope(monkeypatch):
+    sent = []
+    stored = set()
+
+    def post(url, **kwargs):
+        key = kwargs["json"]["dedupe_key"]
+        sent.append(key)
+        request = httpx.Request("POST", url)
+        if "denied" in url:
+            raise httpx.HTTPStatusError(
+                "403", request=request, response=httpx.Response(403, request=request)
+            )
+        outcome = "existing" if key in stored else "created"
+        stored.add(key)
+        return httpx.Response(201, json={"outcome": outcome}, request=request)
+
+    monkeypatch.setattr(sync.httpx, "post", post)
+    items = [recent(id=str(n)) for n in range(sync.NOTIFY_LIMIT + 2)]
+    env = {
+        "EMPIRE_NOTIFICATIONS_API": "https://notify.example/",
+        "BACKLOG_SYNC_TOKEN": "t",
+    }
+    limit = sync.NOTIFY_LIMIT
+    counts = sync.notify_sentry(env, items, TODAY)
+    assert counts == {"queued": limit, "existing": 0, "failed": 0, "deferred": 2}
+    # the next run walks past the stored ones and queues the last two
+    counts = sync.notify_sentry(env, items, TODAY)
+    assert counts == {"queued": 2, "existing": limit, "failed": 0, "deferred": 0}
+    sent.clear()
+    env["EMPIRE_NOTIFICATIONS_API"] = "https://denied.example"
+    counts = sync.notify_sentry(env, items, TODAY)
+    assert counts == {"queued": 0, "existing": 0, "failed": 1, "deferred": 0}
+    assert len(sent) == 1
+
+
+def test_notify_sentry_stops_at_the_first_outage_error(monkeypatch):
+    calls = []
+
+    def post(url, **kwargs):
+        calls.append(url)
+        raise httpx.ReadTimeout("slow", request=httpx.Request("POST", url))
+
+    monkeypatch.setattr(sync.httpx, "post", post)
+    items = [recent(id=str(n)) for n in range(5)]
+    env = {"EMPIRE_NOTIFICATIONS_API": "https://n.example", "BACKLOG_SYNC_TOKEN": "t"}
+    counts = sync.notify_sentry(env, items, TODAY)
+    assert counts["failed"] == 1
+    assert len(calls) == 1

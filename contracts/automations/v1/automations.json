@@ -1283,6 +1283,7 @@
       ],
       "does": "upserts one task per GitHub issue (label autopilot or backlog), Sentry error issue, outcome-review action and incident action by external key; archives issues closed as not planned (D2, 2026-10-23)",
       "scopes": [
+        "notifications.notification:write",
         "tasks.archive:write",
         "tasks.task:read",
         "tasks.task:write"

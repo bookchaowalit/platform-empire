@@ -39,6 +39,10 @@ Environment (nothing secret is printed):
     SENTRY_AUTH_TOKEN, SENTRY_ORG (default personal-yu0)
     EMPIRE_TASKS_API_URL, BACKLOG_SYNC_TOKEN   (writes; optional in --dry-run)
     MONITOR_URL, HEARTBEAT_TOKEN               optional heartbeat ``backlog-sync``
+    EMPIRE_NOTIFICATIONS_API                   optional: Sentry issues first seen in the last
+                                               3 days are queued for the owner in the
+                                               notifications cell (Telegram), one per issue,
+                                               idempotent, sent with BACKLOG_SYNC_TOKEN
 """
 
 from __future__ import annotations
@@ -101,6 +105,9 @@ class Item:
     external_id: str
     body: dict[str, Any]
     archive_reason: str | None = None  # archive the task after the upsert (not planned)
+    first_seen: str | None = (
+        None  # Sentry issues: first-seen date (YYYY-MM-DD), for alerts
+    )
 
     @property
     def key(self) -> str:
@@ -238,7 +245,12 @@ def sentry_item(issue: Mapping[str, Any]) -> Item:
     }
     if issue.get("substatus") == "regressed":
         body["status"] = "todo"  # a regression reopens a done task (runbook rule 2)
-    return Item("sentry", f"{project}/{issue['id']}", body)
+    return Item(
+        "sentry",
+        f"{project}/{issue['id']}",
+        body,
+        first_seen=str(issue["firstSeen"])[:10],
+    )
 
 
 def sentry_issues(sentry: httpx.Client, org: str) -> Iterator[Mapping[str, Any]]:
@@ -738,6 +750,104 @@ def apply(
             report.log("error", key=item.key, kind=type(exc).__name__, status=status)
 
 
+# Only issues first seen this recently are announced (no flood of old ones).
+ALERT_DAYS = 3
+# New notifications stored per run; the rest follow on the next run.
+NOTIFY_LIMIT = 10
+
+
+def sentry_alerts(
+    items: Iterable[Item], today: date | None = None
+) -> list[dict[str, Any]]:
+    """One notification body per recent Sentry issue, oldest key first.
+
+    Each body has the permanent dedupe key ``sentry-issue:<key>``, so the notifications cell
+    stores it once: a run that fails to queue it simply tries again on the next run, and
+    overlapping runs never send it twice. Only the project, the exception type and the
+    Sentry link are sent: never the exception message (runbook rule 5), and not the culprit
+    location either, since a URL path in it can hold an identifier."""
+    since = date.fromordinal(
+        (today or date.today()).toordinal() - ALERT_DAYS
+    ).isoformat()
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for item in sorted(items, key=lambda i: i.key):
+        if (
+            item.source != "sentry"
+            or item.key in seen
+            or (item.first_seen or "") < since
+        ):
+            continue
+        seen.add(item.key)
+        fatal = "level:fatal" in item.body.get("tags", [])
+        what = item.body["title"].split(" at ", 1)[0].removeprefix("[sentry] ")
+        out.append(
+            {
+                "title": f"Sentry: {what}"[:200],
+                "message": f"{what}\n{item.body.get('external_url', '')}",
+                "notification_type": "sentry_issue",
+                "severity": "critical" if fatal else "warning",
+                "dedupe_key": f"sentry-issue:{item.key}"[:200],
+            }
+        )
+    return out
+
+
+def notify_sentry(
+    env: Mapping[str, str], items: Iterable[Item], today: date | None = None
+) -> dict[str, int] | None:
+    """Queues the recent Sentry issues in the notifications cell; never fails the run.
+    Returns counts, or None when alerts are not configured."""
+    api = env.get("EMPIRE_NOTIFICATIONS_API", "").strip()
+    token = env.get("BACKLOG_SYNC_TOKEN", "").strip()
+    if not api or not token or urllib.parse.urlsplit(api).scheme != "https":
+        return None
+    counts = {"queued": 0, "existing": 0, "failed": 0, "deferred": 0}
+    bodies = sentry_alerts(items, today)
+    for n, body in enumerate(bodies):
+        if counts["queued"] >= NOTIFY_LIMIT:
+            counts["deferred"] = len(bodies) - n
+            break
+        try:
+            response = httpx.post(
+                f"{api.rstrip('/')}/v1/notifications",
+                json=body,
+                headers={
+                    "Authorization": f"Bearer {token}",
+                    "X-Empire-Channel": "workflow",
+                },
+                timeout=15,
+                follow_redirects=False,  # never forward a token
+            )
+            response.raise_for_status()
+            # A repeat returns the stored row (outcome existing): it never uses the limit.
+            stored = response.json().get("outcome") if response.content else None
+            counts["existing" if stored == "existing" else "queued"] += 1
+        except (httpx.HTTPError, ValueError) as exc:
+            counts["failed"] += 1
+            status = (
+                exc.response.status_code
+                if isinstance(exc, httpx.HTTPStatusError)
+                else None
+            )
+            print(
+                json.dumps(
+                    {
+                        "event": "backlog.notify",
+                        "ok": False,
+                        "kind": type(exc).__name__,
+                        "status": status,
+                    }
+                )
+            )
+            if status is None or status in (401, 403) or status >= 500:
+                # Unreachable, slow or failing, or the token lacks the scope (before the
+                # rotation): stop here so an outage never eats the run's time budget.
+                # The dedupe key makes the next run try again.
+                break
+    return counts
+
+
 # --- run -------------------------------------------------------------------------------
 
 
@@ -1144,6 +1254,9 @@ def main(argv: list[str] | None = None, env: Mapping[str, str] | None = None) ->
                 tasks, budget=RUN_DEADLINE_SECONDS - (time.monotonic() - started)
             )
         apply(items, api, report, dry_run=args.dry_run)
+        if not args.dry_run and (counts := notify_sentry(env, items)):
+            print(json.dumps({"event": "backlog.notify", **counts}))
+            report.counts["notify_failed"] = counts["failed"]
     finally:
         github_clients = list({id(c): c for c in (gh or {}).values()}.values())
         for client in (*github_clients, app_client, sentry, tasks):
@@ -1159,6 +1272,8 @@ def main(argv: list[str] | None = None, env: Mapping[str, str] | None = None) ->
         detail = f"errors={report.counts['errors']}"
         if report.counts["rate_limited"]:
             detail += f" rate_limited={report.counts['rate_limited']}"
+        if report.counts.get("notify_failed"):
+            detail += f" notify_failed={report.counts['notify_failed']}"
         heartbeat(env, ok, detail)
     return 0 if ok else 1
 
