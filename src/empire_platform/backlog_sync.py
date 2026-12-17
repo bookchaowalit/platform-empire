@@ -750,10 +750,10 @@ def apply(
             report.log("error", key=item.key, kind=type(exc).__name__, status=status)
 
 
-ALERT_DAYS = (
-    3  # only issues first seen this recently are announced (no flood of old ones)
-)
-NOTIFY_LIMIT = 10  # notifications sent per run; the rest follow on the next run
+# Only issues first seen this recently are announced (no flood of old ones).
+ALERT_DAYS = 3
+# New notifications stored per run; the rest follow on the next run.
+NOTIFY_LIMIT = 10
 
 
 def sentry_alerts(
@@ -763,8 +763,9 @@ def sentry_alerts(
 
     Each body has the permanent dedupe key ``sentry-issue:<key>``, so the notifications cell
     stores it once: a run that fails to queue it simply tries again on the next run, and
-    overlapping runs never send it twice. Only the sync's own title (type and location,
-    never the exception message) and the Sentry link are sent (runbook rule 5)."""
+    overlapping runs never send it twice. Only the project, the exception type and the
+    Sentry link are sent: never the exception message (runbook rule 5), and not the culprit
+    location either, since a URL path in it can hold an identifier."""
     since = date.fromordinal(
         (today or date.today()).toordinal() - ALERT_DAYS
     ).isoformat()
@@ -779,10 +780,11 @@ def sentry_alerts(
             continue
         seen.add(item.key)
         fatal = "level:fatal" in item.body.get("tags", [])
+        what = item.body["title"].split(" at ", 1)[0].removeprefix("[sentry] ")
         out.append(
             {
-                "title": f"Sentry: {item.body['title']}"[:200],
-                "message": f"{item.body['title']}\n{item.body.get('external_url', '')}",
+                "title": f"Sentry: {what}"[:200],
+                "message": f"{what}\n{item.body.get('external_url', '')}",
                 "notification_type": "sentry_issue",
                 "severity": "critical" if fatal else "warning",
                 "dedupe_key": f"sentry-issue:{item.key}"[:200],
@@ -800,9 +802,12 @@ def notify_sentry(
     token = env.get("BACKLOG_SYNC_TOKEN", "").strip()
     if not api or not token or urllib.parse.urlsplit(api).scheme != "https":
         return None
-    counts = {"queued": 0, "failed": 0, "deferred": 0}
+    counts = {"queued": 0, "existing": 0, "failed": 0, "deferred": 0}
     bodies = sentry_alerts(items, today)
-    for body in bodies[:NOTIFY_LIMIT]:
+    for n, body in enumerate(bodies):
+        if counts["queued"] >= NOTIFY_LIMIT:
+            counts["deferred"] = len(bodies) - n
+            break
         try:
             response = httpx.post(
                 f"{api.rstrip('/')}/v1/notifications",
@@ -815,8 +820,10 @@ def notify_sentry(
                 follow_redirects=False,  # never forward a token
             )
             response.raise_for_status()
-            counts["queued"] += 1
-        except httpx.HTTPError as exc:
+            # A repeat returns the stored row (outcome existing): it never uses the limit.
+            stored = response.json().get("outcome") if response.content else None
+            counts["existing" if stored == "existing" else "queued"] += 1
+        except (httpx.HTTPError, ValueError) as exc:
             counts["failed"] += 1
             status = (
                 exc.response.status_code
@@ -835,7 +842,6 @@ def notify_sentry(
             )
             if status in (401, 403):
                 break  # the token lacks the scope (before rotation): try again next run
-    counts["deferred"] = max(0, len(bodies) - NOTIFY_LIMIT)
     return counts
 
 

@@ -1255,6 +1255,8 @@ def test_sentry_alerts_one_per_recent_issue_and_never_the_message():
     assert body["severity"] == "warning"
     assert SENTRY["permalink"] in body["message"]
     assert "someone@example.com" not in json.dumps(body)
+    assert "_capture" not in json.dumps(body)  # no culprit location
+    assert body["title"] == "Sentry: devtools-awesome-atlas: ValueError"
     assert (
         sync.sentry_alerts([recent(level="fatal")], TODAY)[0]["severity"] == "critical"
     )
@@ -1266,17 +1268,21 @@ def test_notify_sentry_is_off_without_https_config():
     assert sync.notify_sentry(env, [recent()], TODAY) is None
 
 
-def test_notify_sentry_caps_each_run_and_stops_on_missing_scope(monkeypatch):
+def test_notify_sentry_caps_new_alerts_and_stops_on_missing_scope(monkeypatch):
     sent = []
+    stored = set()
 
     def post(url, **kwargs):
-        sent.append(kwargs["json"]["dedupe_key"])
+        key = kwargs["json"]["dedupe_key"]
+        sent.append(key)
         request = httpx.Request("POST", url)
         if "denied" in url:
             raise httpx.HTTPStatusError(
                 "403", request=request, response=httpx.Response(403, request=request)
             )
-        return httpx.Response(202, request=request)
+        outcome = "existing" if key in stored else "created"
+        stored.add(key)
+        return httpx.Response(201, json={"outcome": outcome}, request=request)
 
     monkeypatch.setattr(sync.httpx, "post", post)
     items = [recent(id=str(n)) for n in range(sync.NOTIFY_LIMIT + 2)]
@@ -1284,14 +1290,14 @@ def test_notify_sentry_caps_each_run_and_stops_on_missing_scope(monkeypatch):
         "EMPIRE_NOTIFICATIONS_API": "https://notify.example/",
         "BACKLOG_SYNC_TOKEN": "t",
     }
+    limit = sync.NOTIFY_LIMIT
     counts = sync.notify_sentry(env, items, TODAY)
-    assert counts == {"queued": sync.NOTIFY_LIMIT, "failed": 0, "deferred": 2}
-    assert len(set(sent)) == sync.NOTIFY_LIMIT
+    assert counts == {"queued": limit, "existing": 0, "failed": 0, "deferred": 2}
+    # the next run walks past the stored ones and queues the last two
+    counts = sync.notify_sentry(env, items, TODAY)
+    assert counts == {"queued": 2, "existing": limit, "failed": 0, "deferred": 0}
     sent.clear()
     env["EMPIRE_NOTIFICATIONS_API"] = "https://denied.example"
-    assert sync.notify_sentry(env, items, TODAY) == {
-        "queued": 0,
-        "failed": 1,
-        "deferred": 2,
-    }
+    counts = sync.notify_sentry(env, items, TODAY)
+    assert counts == {"queued": 0, "existing": 0, "failed": 1, "deferred": 0}
     assert len(sent) == 1
