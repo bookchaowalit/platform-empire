@@ -1234,3 +1234,68 @@ def test_code_search_waits_out_a_rate_limit_too(monkeypatch):
     assert slept == [3.0]
     assert len(searches) == len(sync.FILE_KINDS) + 1
     assert report.counts["errors"] == report.counts["rate_limited"] == 0
+
+
+# --- new Sentry issues reach the owner -----------------------------------------------
+
+
+def test_sentry_alert_lists_new_sentry_tasks_only_and_never_the_message():
+    created = [sync.sentry_item(SENTRY), sync.github_item(issue(7))]
+    body = sync.sentry_alert(created)
+    assert body is not None
+    assert body["title"] == "Sentry: 1 new error issue"
+    assert body["severity"] == "warning"
+    assert SENTRY["permalink"] in body["message"]
+    assert "someone@example.com" not in json.dumps(body)
+    assert body["dedupe_key"] == "sentry-new:" + sync.sentry_item(SENTRY).key
+
+
+def test_sentry_alert_is_critical_for_fatal_and_none_without_sentry_items():
+    fatal = sync.sentry_item({**SENTRY, "level": "fatal"})
+    assert sync.sentry_alert([fatal])["severity"] == "critical"
+    assert sync.sentry_alert([sync.github_item(issue(8))]) is None
+    assert sync.sentry_alert([]) is None
+
+
+def test_sentry_alert_caps_the_list():
+    items = [
+        sync.sentry_item({**SENTRY, "id": str(n)}) for n in range(sync.NOTIFY_LIMIT + 3)
+    ]
+    body = sync.sentry_alert(items)
+    assert body["title"] == f"Sentry: {sync.NOTIFY_LIMIT + 3} new error issues"
+    assert "... and 3 more in the backlog" in body["message"]
+
+
+def test_notify_new_sentry_skips_without_config_and_never_fails(monkeypatch):
+    item = sync.sentry_item(SENTRY)
+    assert sync.notify_new_sentry({}, [item]) == "skipped"
+    assert (
+        sync.notify_new_sentry(
+            {"EMPIRE_NOTIFICATIONS_API": "http://x", "BACKLOG_SYNC_TOKEN": "t"}, [item]
+        )
+        == "skipped"
+    )
+    assert (
+        sync.notify_new_sentry(
+            {"EMPIRE_NOTIFICATIONS_API": "https://n", "BACKLOG_SYNC_TOKEN": "t"}, []
+        )
+        == "none"
+    )
+    sent = {}
+
+    def post(url, **kwargs):
+        sent["url"], sent["json"] = url, kwargs["json"]
+        if "fail" in url:
+            raise httpx.ConnectError("down")
+        return httpx.Response(202, request=httpx.Request("POST", url))
+
+    monkeypatch.setattr(sync.httpx, "post", post)
+    env = {
+        "EMPIRE_NOTIFICATIONS_API": "https://notify.example/",
+        "BACKLOG_SYNC_TOKEN": "t",
+    }
+    assert sync.notify_new_sentry(env, [item]) == "queued"
+    assert sent["url"] == "https://notify.example/v1/notifications"
+    assert sent["json"]["notification_type"] == "sentry_issue"
+    env["EMPIRE_NOTIFICATIONS_API"] = "https://fail.example"
+    assert sync.notify_new_sentry(env, [item]) == "failed"

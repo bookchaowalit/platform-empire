@@ -39,6 +39,9 @@ Environment (nothing secret is printed):
     SENTRY_AUTH_TOKEN, SENTRY_ORG (default personal-yu0)
     EMPIRE_TASKS_API_URL, BACKLOG_SYNC_TOKEN   (writes; optional in --dry-run)
     MONITOR_URL, HEARTBEAT_TOKEN               optional heartbeat ``backlog-sync``
+    EMPIRE_NOTIFICATIONS_API                   optional: new Sentry issues are queued for the
+                                               owner in the notifications cell (Telegram), one
+                                               notification per run, sent with BACKLOG_SYNC_TOKEN
 """
 
 from __future__ import annotations
@@ -689,8 +692,10 @@ def changes(item: Item, task: Mapping[str, Any]) -> dict[str, Any]:
 
 def apply(
     items: Iterable[Item], api: TasksApi | None, report: Report, *, dry_run: bool
-) -> None:
+) -> list[Item]:
+    """Upserts every item; returns the items whose task was created in this run."""
     seen: set[str] = set()
+    created: list[Item] = []
     for item in items:
         if item.key in seen:
             continue
@@ -708,6 +713,7 @@ def apply(
                 result = api.put(item, item.body)
                 task = result["task"]
                 report.log("created", **summary, task=task["number"])
+                created.append(item)
             else:
                 diff = changes(item, task)
                 if not diff:
@@ -736,6 +742,73 @@ def apply(
                 else None
             )
             report.log("error", key=item.key, kind=type(exc).__name__, status=status)
+    return created
+
+
+NOTIFY_LIMIT = 20  # issues listed in one notification; the rest are counted
+
+
+def sentry_alert(created: Iterable[Item]) -> dict[str, Any] | None:
+    """One notification body for the Sentry issues that became new tasks, or None.
+
+    Only the sync's own title (type and location, never the exception message) and the
+    Sentry link are sent, so no personal data leaves the run (runbook rule 5)."""
+    new = sorted((i for i in created if i.source == "sentry"), key=lambda i: i.key)
+    if not new:
+        return None
+    fatal = any("level:fatal" in i.body.get("tags", []) for i in new)
+    lines = [
+        f"- {i.body['title']}\n  {i.body.get('external_url', '')}"
+        for i in new[:NOTIFY_LIMIT]
+    ]
+    if len(new) > NOTIFY_LIMIT:
+        lines.append(f"... and {len(new) - NOTIFY_LIMIT} more in the backlog")
+    return {
+        "title": f"Sentry: {len(new)} new error issue{'s' if len(new) != 1 else ''}",
+        "message": "\n".join(lines)[:7900],
+        "notification_type": "sentry_issue",
+        "severity": "critical" if fatal else "warning",
+        "dedupe_key": "sentry-new:" + ",".join(i.key for i in new)[:200],
+    }
+
+
+def notify_new_sentry(env: Mapping[str, str], created: Iterable[Item]) -> str:
+    """Queues the alert in the notifications cell; never fails the run."""
+    body = sentry_alert(created)
+    api = env.get("EMPIRE_NOTIFICATIONS_API", "").strip()
+    token = env.get("BACKLOG_SYNC_TOKEN", "").strip()
+    if body is None:
+        return "none"
+    if not api or not token or urllib.parse.urlsplit(api).scheme != "https":
+        return "skipped"
+    try:
+        response = httpx.post(
+            f"{api.rstrip('/')}/v1/notifications",
+            json=body,
+            headers={
+                "Authorization": f"Bearer {token}",
+                "X-Empire-Channel": "workflow",
+            },
+            timeout=15,
+            follow_redirects=False,  # never forward a token
+        )
+        response.raise_for_status()
+        return "queued"
+    except httpx.HTTPError as exc:
+        status = (
+            exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None
+        )
+        print(
+            json.dumps(
+                {
+                    "event": "backlog.notify",
+                    "ok": False,
+                    "kind": type(exc).__name__,
+                    "status": status,
+                }
+            )
+        )
+        return "failed"
 
 
 # --- run -------------------------------------------------------------------------------
@@ -1143,7 +1216,11 @@ def main(argv: list[str] | None = None, env: Mapping[str, str] | None = None) ->
             api = TasksApi(
                 tasks, budget=RUN_DEADLINE_SECONDS - (time.monotonic() - started)
             )
-        apply(items, api, report, dry_run=args.dry_run)
+        created = apply(items, api, report, dry_run=args.dry_run)
+        if not args.dry_run:
+            notified = notify_new_sentry(env, created)
+            if notified != "none":
+                print(json.dumps({"event": "backlog.notify", "outcome": notified}))
     finally:
         github_clients = list({id(c): c for c in (gh or {}).values()}.values())
         for client in (*github_clients, app_client, sentry, tasks):
