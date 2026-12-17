@@ -1238,64 +1238,60 @@ def test_code_search_waits_out_a_rate_limit_too(monkeypatch):
 
 # --- new Sentry issues reach the owner -----------------------------------------------
 
+TODAY = sync.date(2026, 12, 17)
 
-def test_sentry_alert_lists_new_sentry_tasks_only_and_never_the_message():
-    created = [sync.sentry_item(SENTRY), sync.github_item(issue(7))]
-    body = sync.sentry_alert(created)
-    assert body is not None
-    assert body["title"] == "Sentry: 1 new error issue"
+
+def recent(**extra):
+    return sync.sentry_item({**SENTRY, "firstSeen": "2026-12-16T03:00:00Z", **extra})
+
+
+def test_sentry_alerts_one_per_recent_issue_and_never_the_message():
+    old = sync.sentry_item({**SENTRY, "id": "1", "firstSeen": "2026-11-01T00:00:00Z"})
+    items = [recent(), recent(), old, sync.github_item(issue(7))]
+    bodies = sync.sentry_alerts(items, TODAY)
+    assert len(bodies) == 1
+    body = bodies[0]
+    assert body["dedupe_key"] == "sentry-issue:" + recent().key
     assert body["severity"] == "warning"
     assert SENTRY["permalink"] in body["message"]
     assert "someone@example.com" not in json.dumps(body)
-    assert body["dedupe_key"] == "sentry-new:" + sync.sentry_item(SENTRY).key
-
-
-def test_sentry_alert_is_critical_for_fatal_and_none_without_sentry_items():
-    fatal = sync.sentry_item({**SENTRY, "level": "fatal"})
-    assert sync.sentry_alert([fatal])["severity"] == "critical"
-    assert sync.sentry_alert([sync.github_item(issue(8))]) is None
-    assert sync.sentry_alert([]) is None
-
-
-def test_sentry_alert_caps_the_list():
-    items = [
-        sync.sentry_item({**SENTRY, "id": str(n)}) for n in range(sync.NOTIFY_LIMIT + 3)
-    ]
-    body = sync.sentry_alert(items)
-    assert body["title"] == f"Sentry: {sync.NOTIFY_LIMIT + 3} new error issues"
-    assert "... and 3 more in the backlog" in body["message"]
-
-
-def test_notify_new_sentry_skips_without_config_and_never_fails(monkeypatch):
-    item = sync.sentry_item(SENTRY)
-    assert sync.notify_new_sentry({}, [item]) == "skipped"
     assert (
-        sync.notify_new_sentry(
-            {"EMPIRE_NOTIFICATIONS_API": "http://x", "BACKLOG_SYNC_TOKEN": "t"}, [item]
-        )
-        == "skipped"
+        sync.sentry_alerts([recent(level="fatal")], TODAY)[0]["severity"] == "critical"
     )
-    assert (
-        sync.notify_new_sentry(
-            {"EMPIRE_NOTIFICATIONS_API": "https://n", "BACKLOG_SYNC_TOKEN": "t"}, []
-        )
-        == "none"
-    )
-    sent = {}
+
+
+def test_notify_sentry_is_off_without_https_config():
+    assert sync.notify_sentry({}, [recent()], TODAY) is None
+    env = {"EMPIRE_NOTIFICATIONS_API": "http://x", "BACKLOG_SYNC_TOKEN": "t"}
+    assert sync.notify_sentry(env, [recent()], TODAY) is None
+
+
+def test_notify_sentry_caps_each_run_and_stops_on_missing_scope(monkeypatch):
+    sent = []
 
     def post(url, **kwargs):
-        sent["url"], sent["json"] = url, kwargs["json"]
-        if "fail" in url:
-            raise httpx.ConnectError("down")
-        return httpx.Response(202, request=httpx.Request("POST", url))
+        sent.append(kwargs["json"]["dedupe_key"])
+        request = httpx.Request("POST", url)
+        if "denied" in url:
+            raise httpx.HTTPStatusError(
+                "403", request=request, response=httpx.Response(403, request=request)
+            )
+        return httpx.Response(202, request=request)
 
     monkeypatch.setattr(sync.httpx, "post", post)
+    items = [recent(id=str(n)) for n in range(sync.NOTIFY_LIMIT + 2)]
     env = {
         "EMPIRE_NOTIFICATIONS_API": "https://notify.example/",
         "BACKLOG_SYNC_TOKEN": "t",
     }
-    assert sync.notify_new_sentry(env, [item]) == "queued"
-    assert sent["url"] == "https://notify.example/v1/notifications"
-    assert sent["json"]["notification_type"] == "sentry_issue"
-    env["EMPIRE_NOTIFICATIONS_API"] = "https://fail.example"
-    assert sync.notify_new_sentry(env, [item]) == "failed"
+    counts = sync.notify_sentry(env, items, TODAY)
+    assert counts == {"queued": sync.NOTIFY_LIMIT, "failed": 0, "deferred": 2}
+    assert len(set(sent)) == sync.NOTIFY_LIMIT
+    sent.clear()
+    env["EMPIRE_NOTIFICATIONS_API"] = "https://denied.example"
+    assert sync.notify_sentry(env, items, TODAY) == {
+        "queued": 0,
+        "failed": 1,
+        "deferred": 2,
+    }
+    assert len(sent) == 1

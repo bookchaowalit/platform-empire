@@ -90,7 +90,8 @@ only sync-owned fields that differ (title, link, labels, project, GitHub state),
 re-run writes nothing; priority and due date are set only on create. It runs as the
 `backlog-sync` automation (`tasks.task:read`, `tasks.task:write`,
 `tasks.archive:write`, `notifications.notification:write`). When `EMPIRE_NOTIFICATIONS_API` is set,
-the Sentry issues that became new tasks in a run are queued as one owner notification (Telegram):
+each Sentry issue first seen in the last 3 days is queued once as an owner notification (Telegram;
+permanent dedupe key, so a failed run retries and overlapping runs never repeat it; at most 10 per run):
 title and link only, never the exception message. GitHub reads use a read-only PAT (`BACKLOG_SYNC_GITHUB_TOKEN(S)`) or,
 when `GITHUB_APP_ID` and `GITHUB_APP_PRIVATE_KEY` are set, a GitHub App installation token per
 owner down-scoped to `issues`, `contents` and `metadata` read (`src/empire_platform/github_app.py`).
