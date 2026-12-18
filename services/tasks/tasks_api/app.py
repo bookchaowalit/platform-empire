@@ -2192,7 +2192,12 @@ def main() -> None:
     # Runs as tasks_api: it holds only the platform and graph entry points (authorize, cell executions,
     # audit, graph.ingest_cell_event), never platform or graph table grants.
     # platform-identity step 3: mirror answered decisions to the identity service when IDENTITY_SHADOW_URL is set.
-    from platform_api.identity_shadow import IdentityShadow, enable_logging, shadow_url
+    from platform_api.identity_shadow import (
+        IdentityShadow,
+        enable_logging,
+        record_outcome,
+        shadow_url,
+    )
     from platform_api.routes import register
 
     mirror_url = shadow_url(os.environ.get("IDENTITY_SHADOW_URL"))
@@ -2217,6 +2222,10 @@ def main() -> None:
             max_lifetime=config.max_lifetime,
             extra_public_key_pems=config.main_public_key_pems[1:],
         ),
-        identity_shadow=IdentityShadow(mirror_url) if mirror_url else None,
+        identity_shadow=IdentityShadow(
+            mirror_url, record=record_outcome(lambda: cluster.connect("tasks_api"))
+        )
+        if mirror_url
+        else None,
     )
     uvicorn.run(app, host=config.host, port=config.port)

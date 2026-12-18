@@ -11,6 +11,10 @@ slow identity service can never take request threads away from this process.
 The log line carries the action, both decisions and reasons only: no token,
 resource id, actor, or workspace. Turn the mirror off by unsetting
 ``IDENTITY_SHADOW_URL`` (rollback for this step).
+
+Each outcome is also counted per UTC day in ``platform.identity_shadow_daily``
+(``record_outcome``), which the daily check (``empire-monitor``) reads to judge
+the cutover gate: 14 consecutive days without a mismatch or identity error.
 """
 
 from __future__ import annotations
@@ -21,6 +25,7 @@ import re
 import sys
 import threading
 import time
+from collections.abc import Callable
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -76,6 +81,21 @@ def shadow_url(raw: str | None) -> str | None:
     return f"{base}/v1/authz/decide"
 
 
+def record_outcome(connect: Callable[[], Any]) -> Callable[[str], None]:
+    """A counter that adds one to today's row for an outcome; it never raises."""
+
+    def record(outcome: str) -> None:
+        try:
+            with connect() as conn:
+                conn.execute("SELECT platform.record_identity_shadow(%s)", (outcome,))
+                conn.commit()
+        except Exception as exc:  # noqa: BLE001 - counting must never stop the mirror
+            _report("record", exc)
+            log.warning("identity_shadow record_failed error=%s", type(exc).__name__)
+
+    return record
+
+
 class IdentityShadow:
     """Callable handed to the decide route; ``start=False`` keeps it synchronous for tests."""
 
@@ -86,8 +106,10 @@ class IdentityShadow:
         *,
         start: bool = True,
         queue_size: int = QUEUE_SIZE,
+        record: Callable[[str], None] | None = None,
     ) -> None:
         self.url = url
+        self.record: Callable[[str], None] = record or (lambda _outcome: None)
         self.client = client or httpx.Client(timeout=TIMEOUT, follow_redirects=False)
         self.dropped = 0
         self._queue: queue.Queue[tuple[Any, ...]] | None = None
@@ -113,6 +135,7 @@ class IdentityShadow:
             self._queue.put_nowait(job)
         except queue.Full:
             self.dropped += 1
+            self.record("dropped")
             if self.dropped % 100 == 1:
                 log.warning("identity_shadow outcome=dropped total=%s", self.dropped)
 
@@ -124,6 +147,7 @@ class IdentityShadow:
                 self.compare(*job)
             except Exception as exc:  # noqa: BLE001 - the mirror must never stop or surface errors
                 _report("error", exc)
+                self.record("error")
                 log.warning(
                     "identity_shadow outcome=error error=%s", type(exc).__name__
                 )
@@ -146,6 +170,7 @@ class IdentityShadow:
             response = self.client.post(self.url, json=body, headers=headers)
         except httpx.HTTPError as exc:
             _report("unreachable", exc)
+            self.record("unreachable")
             log.warning(
                 "identity_shadow outcome=unreachable action=%s error=%s",
                 action,
@@ -153,6 +178,9 @@ class IdentityShadow:
             )
             return
         if response.status_code != 200:
+            # Logged as a mismatch (as before, so log searches keep working) but counted apart:
+            # identity failed to answer, which is not a different decision.
+            self.record("shadow_error")
             log.warning(
                 "identity_shadow outcome=mismatch action=%s primary=%s/%s shadow_status=%s",
                 action,
@@ -166,6 +194,7 @@ class IdentityShadow:
             shadow_decision, shadow_reason = shadow["decision"], shadow["reason"]
         except (ValueError, KeyError, TypeError) as exc:
             _report("invalid_response", exc)
+            self.record("invalid_response")
             log.warning("identity_shadow outcome=invalid_response action=%s", action)
             return
         outcome = (
@@ -173,6 +202,7 @@ class IdentityShadow:
             if (shadow_decision, shadow_reason) == (decision, reason)
             else "mismatch"
         )
+        self.record(outcome)
         level = logging.INFO if outcome == "match" else logging.WARNING
         log.log(
             level,
