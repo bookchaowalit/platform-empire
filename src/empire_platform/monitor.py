@@ -169,8 +169,10 @@ def snapshot(cluster: AnyCluster, dbname: str = "empire") -> dict[str, Any]:
         except (psycopg.errors.UndefinedTable, psycopg.errors.InsufficientPrivilege):
             shadow = None
         else:
+            found: dict[str, dict[str, int]] = {}
             for row in rows:
-                shadow.setdefault(row["day"].isoformat(), {})[row["outcome"]] = row["n"]
+                found.setdefault(row["day"].isoformat(), {})[row["outcome"]] = row["n"]
+            shadow = found
         now = cast(DictRow, conn.execute("SELECT now() AS now").fetchone())["now"]
     return {
         "taken_at": now.isoformat(),
