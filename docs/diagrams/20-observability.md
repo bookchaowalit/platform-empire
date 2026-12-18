@@ -50,6 +50,7 @@ Sources: `src/empire_platform/_sentry.py`, `services/tasks/tasks_api/app.py` (`a
 | cross-workspace denials 24 h | `empire-monitor` | any → warn |
 | cell execution running | `empire-monitor` | > 15 min warn, > 24 h breach |
 | token expiry (token dir) | `empire-monitor` | ≤ 7 days warn, expired breach |
+| identity cutover gate (`platform.identity_shadow_daily`) | `empire-monitor` | mismatch, identity error or recorded incident yesterday/today → warn (14-day count restarts); 14 clean days → warn once (owner decides step 2) |
 | 5xx rate, p95 | `PRODUCT.md` Measures says Sentry and uptime worker | no metric code in repo ("needs request metrics", cutover runbook) |
 
 Sources: `src/empire_platform/monitor.py` docstring, `docs/runbooks/tasks-cutover-and-rollback.md` (Daily check), `docs/runbooks/cell-executions-and-tokens.md`

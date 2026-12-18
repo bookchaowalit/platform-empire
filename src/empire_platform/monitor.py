@@ -16,6 +16,13 @@ one and reports every check as ``ok``, ``warn``, or ``breach``:
   cell's finish call was lost, see docs/runbooks/cell-executions-and-tokens.md
 - automation tokens in the token directory expiring within 7 days (warn) or
   expired (breach); only the ``exp`` and ``iat`` claims are read
+- identity cutover gate (owner decision 2026-12-18): consecutive whole UTC days
+  of identity shadow comparisons with matches and no mismatch, identity error
+  (non-200, timeout, unreachable, invalid answer), failed counter write,
+  unclean tasks-api restart (more ``started`` than ``stopped``) or recorded
+  auth incident, from ``platform.identity_shadow_daily``; reported as
+  unknown (the other checks still run) while migration 0013 is missing. A failure yesterday or today warns
+  (the count restarts); reaching 14 days warns once (the owner decides step 2)
 
 Exit code 0 when all checks pass, 1 for a warning, 2 for a breach.
 
@@ -32,10 +39,11 @@ import sys
 import urllib.error
 import urllib.request
 from dataclasses import asdict, dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
 
+import psycopg
 from psycopg.rows import DictRow, dict_row
 
 from empire_platform.devdb import AnyCluster, default_cluster
@@ -59,6 +67,17 @@ TOKEN_DIR = Path(
     )
 )
 LEVELS = {"ok": 0, "warn": 1, "breach": 2}
+IDENTITY_GATE_DAYS = 14
+# Outcomes that restart the identity gate; 'dropped' (tasks-api queue full) is shown, not counted.
+IDENTITY_GATE_FAILURES = (
+    "mismatch",
+    "shadow_error",
+    "unreachable",
+    "invalid_response",
+    "error",
+    "incident",
+    "write_failed",
+)
 
 
 @dataclass
@@ -138,6 +157,23 @@ def snapshot(cluster: AnyCluster, dbname: str = "empire") -> dict[str, Any]:
                 ),
             )
         }
+        # None: the table is missing (migration 0013 not applied) or not readable; the gate is
+        # then unknown and every other check still runs (the savepoint keeps the transaction).
+        shadow: dict[str, dict[str, int]] | None = {}
+        try:
+            with conn.transaction():
+                rows = conn.execute(
+                    "SELECT day, outcome, n FROM platform.identity_shadow_daily"
+                    " WHERE day >= (now() AT TIME ZONE 'UTC')::date - %s ORDER BY day",
+                    (IDENTITY_GATE_DAYS + 2,),
+                ).fetchall()
+        except (psycopg.errors.UndefinedTable, psycopg.errors.InsufficientPrivilege):
+            shadow = None
+        else:
+            found: dict[str, dict[str, int]] = {}
+            for row in rows:
+                found.setdefault(row["day"].isoformat(), {})[row["outcome"]] = row["n"]
+            shadow = found
         now = cast(DictRow, conn.execute("SELECT now() AS now").fetchone())["now"]
     return {
         "taken_at": now.isoformat(),
@@ -153,6 +189,66 @@ def snapshot(cluster: AnyCluster, dbname: str = "empire") -> dict[str, Any]:
         "writes_enabled": bool(writes and writes["value"] == "true"),
         "workspace_mismatch_denials_24h": mismatches,
         "cell_executions": cells,
+        "identity_shadow_daily": shadow,
+    }
+
+
+def unclean_restarts(counts: dict[str, int]) -> int:
+    """Processes that started that day without a clean stop: their unflushed counts may be lost."""
+    return max(0, counts.get("started", 0) - counts.get("stopped", 0))
+
+
+def identity_gate(
+    daily: dict[str, dict[str, int]] | None, today: date
+) -> dict[str, Any] | None:
+    """How far the identity cutover gate has got, or None when no shadow outcome was recorded.
+
+    ``daily`` None (the table is missing) gives an ``unknown`` gate that never passes.
+
+    Counts whole UTC days back from yesterday while a day has matches and none of
+    ``IDENTITY_GATE_FAILURES``; a day without comparisons stops the count (no evidence).
+    """
+    if daily is None:
+        return {
+            "status": "unknown",
+            "days": 0,
+            "required": IDENTITY_GATE_DAYS,
+            "passed": False,
+            "last_failure_day": None,
+            "clean_through": None,
+            "reason": "table platform.identity_shadow_daily missing or not readable (migration 0013)",
+        }
+    if not daily:
+        return None
+
+    def failures(day: date) -> int:
+        counts = daily.get(day.isoformat(), {})
+        return sum(
+            counts.get(outcome, 0) for outcome in IDENTITY_GATE_FAILURES
+        ) + unclean_restarts(counts)
+
+    days = 0
+    day = today - timedelta(days=1)
+    while days < IDENTITY_GATE_DAYS:
+        if failures(day) or not daily.get(day.isoformat(), {}).get("match"):
+            break
+        days += 1
+        day -= timedelta(days=1)
+    failed_days = sorted(d for d in daily if failures(date.fromisoformat(d)))
+    if failures(today):
+        days, last_day = 0, today + timedelta(days=IDENTITY_GATE_DAYS)
+    else:
+        last_day = today + timedelta(days=IDENTITY_GATE_DAYS - days - 1)
+    return {
+        "status": "passed" if days >= IDENTITY_GATE_DAYS else "counting",
+        "days": days,
+        "required": IDENTITY_GATE_DAYS,
+        "passed": days >= IDENTITY_GATE_DAYS,
+        "last_failure_day": failed_days[-1] if failed_days else None,
+        # the last day that must stay clean; the gate passes when that day is over
+        "clean_through": (today - timedelta(days=1)).isoformat()
+        if days >= IDENTITY_GATE_DAYS
+        else last_day.isoformat(),
     }
 
 
@@ -321,6 +417,29 @@ def evaluate(
                 )
             )
 
+    daily = current.get("identity_shadow_daily") or {}
+    for day in sorted({now.date() - timedelta(days=1), now.date()}):
+        counts = daily.get(day.isoformat(), {})
+        decided = counts.get("mismatch", 0)
+        errors = sum(
+            counts.get(o, 0)
+            for o in ("shadow_error", "unreachable", "invalid_response", "error")
+        )
+        incidents = counts.get("incident", 0)
+        lost = counts.get("write_failed", 0)
+        restarts = unclean_restarts(counts)
+        if decided or errors or incidents or lost or restarts:
+            findings.append(
+                Finding(
+                    "identity_gate_reset",
+                    "warn",
+                    f"{day}: {decided} decision mismatches, {errors} identity errors,"
+                    f" {incidents} recorded incidents, {lost} failed counter writes,"
+                    f" {restarts} unclean restarts;"
+                    f" the {IDENTITY_GATE_DAYS}-day count restarts",
+                )
+            )
+
     down_since = None
     if api_up is False:
         down_since = api_down_since or now.isoformat()
@@ -347,19 +466,50 @@ def run(
     findings, down_since = evaluate(
         current, state.get("snapshot"), probe(api), state.get("api_down_since"), now
     )
+    gate = identity_gate(current.get("identity_shadow_daily", {}), now.date())
+    announced = bool(state.get("identity_gate_announced"))
+    if gate and gate["passed"] and not announced:
+        findings.append(
+            Finding(
+                "identity_gate_passed",
+                "warn",
+                f"{gate['days']} clean shadow days through {gate['clean_through']}:"
+                " the owner decides step 2 (decide at identity, one cell at a time)",
+            )
+        )
+    announced = bool(gate and gate["passed"])
     level = max((f.level for f in findings), key=LEVELS.__getitem__, default="ok")
     report = {
         "level": level,
         "checked_at": now.isoformat(timespec="seconds"),
         "api_checked": api is not None,
         "findings": [asdict(f) for f in findings],
+        "identity_gate": gate,
         "snapshot": current,
     }
     state_path.write_text(
-        json.dumps({"snapshot": current, "api_down_since": down_since}, indent=2)
+        json.dumps(
+            {
+                "snapshot": current,
+                "api_down_since": down_since,
+                "identity_gate_announced": announced,
+            },
+            indent=2,
+        )
     )
     (state_dir / "latest.json").write_text(json.dumps(report, indent=2))
     return report
+
+
+def gate_line(gate: dict[str, Any]) -> str:
+    if gate.get("status") == "unknown":
+        return f"identity gate: unknown ({gate['reason']})"
+    if gate["passed"]:
+        return f"identity gate: PASS ({gate['days']} clean days through {gate['clean_through']})"
+    return (
+        f"identity gate: {gate['days']}/{gate['required']} clean days;"
+        f" passes after {gate['clean_through']} if no mismatch or identity error"
+    )
 
 
 def alert_text(report: dict[str, Any]) -> tuple[str, str]:
@@ -369,6 +519,8 @@ def alert_text(report: dict[str, Any]) -> tuple[str, str]:
         "breach": "Tasks platform: rollback signal",
     }[report["level"]]
     lines = [f"checked {report['checked_at']}"]
+    if report.get("identity_gate"):
+        lines.append(gate_line(report["identity_gate"]))
     for finding in report["findings"]:
         where = f" [{finding['workspace']}]" if finding.get("workspace") else ""
         lines.append(
@@ -451,6 +603,8 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(report, indent=2))
     else:
         print(f"tasks platform check: {report['level']}")
+        if report.get("identity_gate"):
+            print(f"  {gate_line(report['identity_gate'])}")
         for finding in report["findings"]:
             where = f" [{finding['workspace']}]" if finding["workspace"] else ""
             print(

@@ -11,16 +11,33 @@ slow identity service can never take request threads away from this process.
 The log line carries the action, both decisions and reasons only: no token,
 resource id, actor, or workspace. Turn the mirror off by unsetting
 ``IDENTITY_SHADOW_URL`` (rollback for this step).
+
+Each outcome is also counted per UTC day in ``platform.identity_shadow_daily``,
+which the daily check (``empire-monitor``) reads to judge the cutover gate: 14
+consecutive days without a mismatch or identity error. Counts are kept in memory
+and written only by the background worker (``record_outcome`` builds the writer),
+never on a request thread. A failed write keeps its counts for the next try and
+adds ``write_failed`` for that day, so the gate never counts a day with lost
+counts as clean. The worker retries every ``FLUSH_SECONDS`` even when idle and
+flushes once more at a clean exit. The worker adds ``started`` when it starts and
+``stopped`` only when its final flush succeeds; a crash (more starts than stops
+that day) can lose up to ``FLUSH_SECONDS`` of counts, so the gate does not count
+that day as clean. Before migration 0013 is applied every write fails and the
+mirror keeps working.
 """
 
 from __future__ import annotations
 
+import atexit
 import logging
 import queue
 import re
 import sys
 import threading
 import time
+from collections import Counter
+from collections.abc import Callable
+from datetime import UTC, date, datetime, timedelta
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -46,6 +63,10 @@ def _report(kind: str, exc: BaseException) -> None:
 log = logging.getLogger("platform_api.identity_shadow")
 TIMEOUT = httpx.Timeout(2.0, connect=1.0, pool=0.5)
 QUEUE_SIZE = 256
+FLUSH_SECONDS = 5.0
+# Counts older than this are given up when they still cannot be written (the function refuses them).
+KEEP_DAYS = 7
+Counts = dict[tuple[date, str], int]
 _UNSAFE = re.compile(r"[^a-z0-9_.:-]")
 
 
@@ -76,6 +97,25 @@ def shadow_url(raw: str | None) -> str | None:
     return f"{base}/v1/authz/decide"
 
 
+def _today() -> date:
+    return datetime.now(UTC).date()
+
+
+def record_outcome(connect: Callable[[], Any]) -> Callable[[Counts], None]:
+    """A writer that adds a batch of (day, outcome) counts in one transaction; it raises on failure."""
+
+    def write(counts: Counts) -> None:
+        with connect() as conn:
+            for (day, outcome), n in sorted(counts.items()):
+                conn.execute(
+                    "SELECT platform.add_identity_shadow_counts(%s, %s, %s)",
+                    (day, outcome, n),
+                )
+            conn.commit()
+
+    return write
+
+
 class IdentityShadow:
     """Callable handed to the decide route; ``start=False`` keeps it synchronous for tests."""
 
@@ -86,16 +126,24 @@ class IdentityShadow:
         *,
         start: bool = True,
         queue_size: int = QUEUE_SIZE,
+        record: Callable[[Counts], None] | None = None,
     ) -> None:
         self.url = url
+        self._write = record
+        self._pending: Counter[tuple[date, str]] = Counter()
+        self._lock = threading.Lock()
+        self._write_failing = False
+        self._last_flush = time.monotonic()
         self.client = client or httpx.Client(timeout=TIMEOUT, follow_redirects=False)
         self.dropped = 0
         self._queue: queue.Queue[tuple[Any, ...]] | None = None
         if start:
             self._queue = queue.Queue(maxsize=queue_size)
+            self.count("started")
             threading.Thread(
                 target=self._work, name="identity-shadow", daemon=True
             ).start()
+            atexit.register(self.close)
 
     def __call__(
         self,
@@ -108,27 +156,84 @@ class IdentityShadow:
         job = (body, authorization, channel, decision, reason)
         if self._queue is None:
             self.compare(*job)
+            self.flush()
             return
         try:
             self._queue.put_nowait(job)
         except queue.Full:
             self.dropped += 1
+            self.count("dropped")  # memory only: the request thread never writes
             if self.dropped % 100 == 1:
                 log.warning("identity_shadow outcome=dropped total=%s", self.dropped)
 
     def _work(self) -> None:
         assert self._queue is not None
         while True:
-            job = self._queue.get()
+            try:
+                job = self._queue.get(timeout=FLUSH_SECONDS)
+            except queue.Empty:  # idle: retry what a failed write kept
+                self.flush()
+                continue
             try:
                 self.compare(*job)
             except Exception as exc:  # noqa: BLE001 - the mirror must never stop or surface errors
                 _report("error", exc)
+                self.count("error")
                 log.warning(
                     "identity_shadow outcome=error error=%s", type(exc).__name__
                 )
             finally:
+                if (
+                    self._queue.empty()
+                    or time.monotonic() - self._last_flush >= FLUSH_SECONDS
+                ):
+                    self.flush()
                 self._queue.task_done()
+
+    def close(self) -> bool:
+        """Final flush at a clean exit; ``stopped`` is written only together with the rest."""
+        self.count("stopped")
+        return self.flush()
+
+    def count(self, outcome: str) -> None:
+        """Add one to today's count; memory only, safe from any thread."""
+        if self._write is None:
+            return
+        with self._lock:
+            self._pending[(_today(), outcome)] += 1
+
+    def flush(self) -> bool:
+        """Write the pending counts (background worker only). On failure keep them and mark the day."""
+        self._last_flush = time.monotonic()
+        if self._write is None:
+            return True
+        today = _today()
+        with self._lock:
+            batch = {
+                key: n
+                for key, n in self._pending.items()
+                if key[0] >= today - timedelta(days=KEEP_DAYS)
+            }
+            self._pending.clear()
+        if not batch:
+            return True
+        try:
+            self._write(batch)
+        except Exception as exc:  # noqa: BLE001 - counting must never stop the mirror
+            with self._lock:
+                self._pending.update(batch)
+                self._pending[(today, "write_failed")] += 1
+            _report("record", exc)
+            if not self._write_failing:
+                log.warning(
+                    "identity_shadow record_failed error=%s", type(exc).__name__
+                )
+            self._write_failing = True
+            return False
+        if self._write_failing:
+            log.warning("identity_shadow record_recovered")
+            self._write_failing = False
+        return True
 
     def compare(
         self,
@@ -146,6 +251,7 @@ class IdentityShadow:
             response = self.client.post(self.url, json=body, headers=headers)
         except httpx.HTTPError as exc:
             _report("unreachable", exc)
+            self.count("unreachable")
             log.warning(
                 "identity_shadow outcome=unreachable action=%s error=%s",
                 action,
@@ -153,6 +259,9 @@ class IdentityShadow:
             )
             return
         if response.status_code != 200:
+            # Logged as a mismatch (as before, so log searches keep working) but counted apart:
+            # identity failed to answer, which is not a different decision.
+            self.count("shadow_error")
             log.warning(
                 "identity_shadow outcome=mismatch action=%s primary=%s/%s shadow_status=%s",
                 action,
@@ -166,6 +275,7 @@ class IdentityShadow:
             shadow_decision, shadow_reason = shadow["decision"], shadow["reason"]
         except (ValueError, KeyError, TypeError) as exc:
             _report("invalid_response", exc)
+            self.count("invalid_response")
             log.warning("identity_shadow outcome=invalid_response action=%s", action)
             return
         outcome = (
@@ -173,6 +283,7 @@ class IdentityShadow:
             if (shadow_decision, shadow_reason) == (decision, reason)
             else "mismatch"
         )
+        self.count(outcome)
         level = logging.INFO if outcome == "match" else logging.WARNING
         log.log(
             level,
