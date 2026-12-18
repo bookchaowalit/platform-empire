@@ -20,7 +20,7 @@ import pytest
 from conftest import add_member, create_workspace, delegate
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from platform_api.identity_shadow import IdentityShadow, shadow_url
+from platform_api.identity_shadow import IdentityShadow, mirror_key, shadow_url
 from platform_api.routes import register
 from tasks_api.auth import TokenVerifier
 
@@ -184,6 +184,32 @@ def test_mirror_failure_never_raises(caplog):
     with caplog.at_level(logging.INFO, logger="platform_api.identity_shadow"):
         mirror(handler)({"action": "a.b:read"}, "Bearer t", None, "allow", "allowed")
     assert "outcome=unreachable" in caplog.text
+
+
+def test_mirror_sends_the_mirror_key_only_when_set():
+    seen = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.headers.get("x-identity-shadow-key"))
+        return httpx.Response(200, json={"decision": "allow", "reason": "allowed"})
+
+    mirror(handler)({"action": "a.b:read"}, "Bearer t", None, "allow", "allowed")
+    IdentityShadow(
+        "https://identity.test/v1/authz/decide",
+        httpx.Client(transport=httpx.MockTransport(handler)),
+        start=False,
+        key="k" * 32,
+    )({"action": "a.b:read"}, "Bearer t", None, "allow", "allowed")
+    assert seen == [None, "k" * 32]
+
+
+def test_mirror_key_must_be_long_enough():
+    assert mirror_key(None) is None
+    assert mirror_key("  ") is None
+    assert mirror_key("k" * 32) == "k" * 32
+    for bad in ("short", "k" * 20 + "\n" + "k" * 20, "k" * 31 + " k", "k" * 32 + "é"):
+        with pytest.raises(SystemExit):
+            mirror_key(bad)
 
 
 def test_shadow_url_requires_https():

@@ -8,6 +8,10 @@ compares the two answers. The caller never waits for it and never sees its
 answer; when the queue is full the comparison is dropped (and counted), so a
 slow identity service can never take request threads away from this process.
 
+When ``IDENTITY_SHADOW_MIRROR_KEY`` is set, each mirrored request carries it in
+``x-identity-shadow-key``, so identity in ``record`` mode answers it without
+recording it a second time (CANARY-AND-ROLLBACK P2 in platform-identity).
+
 The log line carries the action, both decisions and reasons only: no token,
 resource id, actor, or workspace. Turn the mirror off by unsetting
 ``IDENTITY_SHADOW_URL`` (rollback for this step).
@@ -68,6 +72,7 @@ FLUSH_SECONDS = 5.0
 KEEP_DAYS = 7
 Counts = dict[tuple[date, str], int]
 _UNSAFE = re.compile(r"[^a-z0-9_.:-]")
+_KEY = re.compile(r"[A-Za-z0-9_.~-]+")
 
 
 def _code(value: object) -> str:
@@ -95,6 +100,19 @@ def shadow_url(raw: str | None) -> str | None:
     if not (parts.scheme == "https" and parts.hostname) and not local:
         raise SystemExit("IDENTITY_SHADOW_URL must be an HTTPS URL")
     return f"{base}/v1/authz/decide"
+
+
+def mirror_key(raw: str | None) -> str | None:
+    """The key that marks mirrored requests for identity, or None when unset."""
+    if raw is None or not raw.strip():
+        return None
+    key = raw.strip()
+    # Header-safe only: httpx would refuse a bad value per request and quote it in the error it raises.
+    if len(key) < 32 or not _KEY.fullmatch(key):
+        raise SystemExit(
+            "IDENTITY_SHADOW_MIRROR_KEY must be at least 32 characters of A-Z a-z 0-9 _ - . ~"
+        )
+    return key
 
 
 def _today() -> date:
@@ -127,8 +145,10 @@ class IdentityShadow:
         start: bool = True,
         queue_size: int = QUEUE_SIZE,
         record: Callable[[Counts], None] | None = None,
+        key: str | None = None,
     ) -> None:
         self.url = url
+        self._key = key
         self._write = record
         self._pending: Counter[tuple[date, str]] = Counter()
         self._lock = threading.Lock()
@@ -247,6 +267,8 @@ class IdentityShadow:
         headers = {"Authorization": authorization or ""}
         if channel is not None:
             headers["x-empire-channel"] = channel
+        if self._key is not None:
+            headers["x-identity-shadow-key"] = self._key
         try:
             response = self.client.post(self.url, json=body, headers=headers)
         except httpx.HTTPError as exc:
