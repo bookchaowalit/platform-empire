@@ -18,12 +18,17 @@ consecutive days without a mismatch or identity error. Counts are kept in memory
 and written only by the background worker (``record_outcome`` builds the writer),
 never on a request thread. A failed write keeps its counts for the next try and
 adds ``write_failed`` for that day, so the gate never counts a day with lost
-counts as clean. Before migration 0013 is applied every write fails and the
+counts as clean. The worker retries every ``FLUSH_SECONDS`` even when idle and
+flushes once more at a clean exit. The worker adds ``started`` when it starts and
+``stopped`` only when its final flush succeeds; a crash (more starts than stops
+that day) can lose up to ``FLUSH_SECONDS`` of counts, so the gate does not count
+that day as clean. Before migration 0013 is applied every write fails and the
 mirror keeps working.
 """
 
 from __future__ import annotations
 
+import atexit
 import logging
 import queue
 import re
@@ -134,9 +139,11 @@ class IdentityShadow:
         self._queue: queue.Queue[tuple[Any, ...]] | None = None
         if start:
             self._queue = queue.Queue(maxsize=queue_size)
+            self.count("started")
             threading.Thread(
                 target=self._work, name="identity-shadow", daemon=True
             ).start()
+            atexit.register(self.close)
 
     def __call__(
         self,
@@ -162,7 +169,11 @@ class IdentityShadow:
     def _work(self) -> None:
         assert self._queue is not None
         while True:
-            job = self._queue.get()
+            try:
+                job = self._queue.get(timeout=FLUSH_SECONDS)
+            except queue.Empty:  # idle: retry what a failed write kept
+                self.flush()
+                continue
             try:
                 self.compare(*job)
             except Exception as exc:  # noqa: BLE001 - the mirror must never stop or surface errors
@@ -178,6 +189,11 @@ class IdentityShadow:
                 ):
                     self.flush()
                 self._queue.task_done()
+
+    def close(self) -> bool:
+        """Final flush at a clean exit; ``stopped`` is written only together with the rest."""
+        self.count("stopped")
+        return self.flush()
 
     def count(self, outcome: str) -> None:
         """Add one to today's count; memory only, safe from any thread."""

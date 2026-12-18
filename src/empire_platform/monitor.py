@@ -18,8 +18,9 @@ one and reports every check as ``ok``, ``warn``, or ``breach``:
   expired (breach); only the ``exp`` and ``iat`` claims are read
 - identity cutover gate (owner decision 2026-12-18): consecutive whole UTC days
   of identity shadow comparisons with matches and no mismatch, identity error
-  (non-200, timeout, unreachable, invalid answer), failed counter write or
-  recorded auth incident, from ``platform.identity_shadow_daily``; reported as
+  (non-200, timeout, unreachable, invalid answer), failed counter write,
+  unclean tasks-api restart (more ``started`` than ``stopped``) or recorded
+  auth incident, from ``platform.identity_shadow_daily``; reported as
   unknown (the other checks still run) while migration 0013 is missing. A failure yesterday or today warns
   (the count restarts); reaching 14 days warns once (the owner decides step 2)
 
@@ -192,6 +193,11 @@ def snapshot(cluster: AnyCluster, dbname: str = "empire") -> dict[str, Any]:
     }
 
 
+def unclean_restarts(counts: dict[str, int]) -> int:
+    """Processes that started that day without a clean stop: their unflushed counts may be lost."""
+    return max(0, counts.get("started", 0) - counts.get("stopped", 0))
+
+
 def identity_gate(
     daily: dict[str, dict[str, int]] | None, today: date
 ) -> dict[str, Any] | None:
@@ -217,7 +223,9 @@ def identity_gate(
 
     def failures(day: date) -> int:
         counts = daily.get(day.isoformat(), {})
-        return sum(counts.get(outcome, 0) for outcome in IDENTITY_GATE_FAILURES)
+        return sum(
+            counts.get(outcome, 0) for outcome in IDENTITY_GATE_FAILURES
+        ) + unclean_restarts(counts)
 
     days = 0
     day = today - timedelta(days=1)
@@ -419,13 +427,15 @@ def evaluate(
         )
         incidents = counts.get("incident", 0)
         lost = counts.get("write_failed", 0)
-        if decided or errors or incidents or lost:
+        restarts = unclean_restarts(counts)
+        if decided or errors or incidents or lost or restarts:
             findings.append(
                 Finding(
                     "identity_gate_reset",
                     "warn",
                     f"{day}: {decided} decision mismatches, {errors} identity errors,"
-                    f" {incidents} recorded incidents, {lost} failed counter writes;"
+                    f" {incidents} recorded incidents, {lost} failed counter writes,"
+                    f" {restarts} unclean restarts;"
                     f" the {IDENTITY_GATE_DAYS}-day count restarts",
                 )
             )

@@ -134,6 +134,7 @@ def test_only_tasks_api_counts_and_only_the_monitor_reads(cluster, clean_counts)
             conn.rollback()
         for day, outcome, n in (
             (today, "forged", 1),
+            (today, "incident", 1),  # operator only
             (today, "match", 0),
             (today + timedelta(days=1), "match", 1),
             (today - timedelta(days=8), "match", 1),
@@ -240,6 +241,81 @@ def test_a_full_queue_never_writes_on_the_request_thread():
         totals.update({outcome: n for (_, outcome), n in counts.items()})
     assert totals["dropped"] == shadow.dropped
     assert totals["match"] == 10 - shadow.dropped
+    assert totals["started"] == 1
+
+
+def test_idle_worker_retries_a_failed_write(monkeypatch):
+    """A failed last batch (holding a mismatch) is written without waiting for new requests."""
+    import threading
+
+    from platform_api import identity_shadow
+
+    monkeypatch.setattr(identity_shadow, "FLUSH_SECONDS", 0.05)
+    written = threading.Event()
+    attempts = []
+
+    def writer(counts):
+        attempts.append(dict(counts))
+        if len(attempts) == 1:
+            raise psycopg.OperationalError("database down")
+        written.set()
+
+    shadow = IdentityShadow(
+        "https://identity.test/v1/authz/decide",
+        httpx.Client(
+            transport=httpx.MockTransport(
+                lambda _: httpx.Response(
+                    200, json={"decision": "deny", "reason": "no_permission"}
+                )
+            )
+        ),
+        record=writer,
+    )
+    shadow({"action": "a.b:read"}, "Bearer t", None, "allow", "allowed")
+    assert written.wait(5)  # no second request: the idle timer retried
+    today = datetime.now(UTC).date()
+    assert attempts[-1][(today, "mismatch")] == 1
+    assert attempts[-1][(today, "write_failed")] == 1
+    assert attempts[-1][(today, "started")] == 1
+
+
+def test_clean_exit_writes_stopped_only_with_the_final_flush():
+    writes = []
+    shadow = ok_mirror(start=False, record=lambda counts: writes.append(dict(counts)))
+    shadow.count("started")
+    shadow({"action": "a.b:read"}, "Bearer t", None, "allow", "allowed")
+    assert shadow.close() is True
+    today = datetime.now(UTC).date()
+    assert writes[-1] == {(today, "stopped"): 1}
+
+    def broken(counts):
+        raise psycopg.OperationalError("database down")
+
+    failing = ok_mirror(start=False, record=broken)
+    assert failing.close() is False  # 'stopped' never reaches the table
+
+
+def test_an_unclean_restart_is_not_a_clean_day():
+    today = TODAY
+    clean = days(today - timedelta(days=3), 3, match=600)
+    clean["2026-12-16"].update(started=1, stopped=1)  # a deploy: graceful
+    assert identity_gate(clean, today)["days"] == 3
+    crashed = days(today - timedelta(days=3), 3, match=600)
+    crashed["2026-12-16"].update(
+        started=2, stopped=1
+    )  # one process never stopped cleanly
+    assert identity_gate(crashed, today)["days"] == 1
+    now = datetime(2026, 12, 18, 2, 17, tzinfo=UTC)
+    snap = {
+        "workspaces": {},
+        "outbox": {"oldest_age_seconds": 0, "max_attempts": 0, "graph_lagging": 0},
+        "writes_enabled": True,
+        "workspace_mismatch_denials_24h": 0,
+        "cell_executions": {},
+        "identity_shadow_daily": {"2026-12-17": {"match": 500, "started": 1}},
+    }
+    findings = evaluate(snap, None, None, None, now)[0]
+    assert "1 unclean restarts" in findings[0].detail
 
 
 def test_a_failed_write_is_kept_and_marks_the_day(caplog):
