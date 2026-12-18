@@ -18,8 +18,9 @@ one and reports every check as ``ok``, ``warn``, or ``breach``:
   expired (breach); only the ``exp`` and ``iat`` claims are read
 - identity cutover gate (owner decision 2026-12-18): consecutive whole UTC days
   of identity shadow comparisons with matches and no mismatch, identity error
-  (non-200, timeout, unreachable, invalid answer) or recorded auth incident,
-  from ``platform.identity_shadow_daily``. A failure yesterday or today warns
+  (non-200, timeout, unreachable, invalid answer), failed counter write or
+  recorded auth incident, from ``platform.identity_shadow_daily``; reported as
+  unknown (the other checks still run) while migration 0013 is missing. A failure yesterday or today warns
   (the count restarts); reaching 14 days warns once (the owner decides step 2)
 
 Exit code 0 when all checks pass, 1 for a warning, 2 for a breach.
@@ -41,6 +42,7 @@ from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
 
+import psycopg
 from psycopg.rows import DictRow, dict_row
 
 from empire_platform.devdb import AnyCluster, default_cluster
@@ -73,6 +75,7 @@ IDENTITY_GATE_FAILURES = (
     "invalid_response",
     "error",
     "incident",
+    "write_failed",
 )
 
 
@@ -153,13 +156,21 @@ def snapshot(cluster: AnyCluster, dbname: str = "empire") -> dict[str, Any]:
                 ),
             )
         }
-        shadow: dict[str, dict[str, int]] = {}
-        for row in conn.execute(
-            "SELECT day, outcome, n FROM platform.identity_shadow_daily"
-            " WHERE day >= (now() AT TIME ZONE 'UTC')::date - %s ORDER BY day",
-            (IDENTITY_GATE_DAYS + 2,),
-        ):
-            shadow.setdefault(row["day"].isoformat(), {})[row["outcome"]] = row["n"]
+        # None: the table is missing (migration 0013 not applied) or not readable; the gate is
+        # then unknown and every other check still runs (the savepoint keeps the transaction).
+        shadow: dict[str, dict[str, int]] | None = {}
+        try:
+            with conn.transaction():
+                rows = conn.execute(
+                    "SELECT day, outcome, n FROM platform.identity_shadow_daily"
+                    " WHERE day >= (now() AT TIME ZONE 'UTC')::date - %s ORDER BY day",
+                    (IDENTITY_GATE_DAYS + 2,),
+                ).fetchall()
+        except (psycopg.errors.UndefinedTable, psycopg.errors.InsufficientPrivilege):
+            shadow = None
+        else:
+            for row in rows:
+                shadow.setdefault(row["day"].isoformat(), {})[row["outcome"]] = row["n"]
         now = cast(DictRow, conn.execute("SELECT now() AS now").fetchone())["now"]
     return {
         "taken_at": now.isoformat(),
@@ -180,13 +191,25 @@ def snapshot(cluster: AnyCluster, dbname: str = "empire") -> dict[str, Any]:
 
 
 def identity_gate(
-    daily: dict[str, dict[str, int]], today: date
+    daily: dict[str, dict[str, int]] | None, today: date
 ) -> dict[str, Any] | None:
     """How far the identity cutover gate has got, or None when no shadow outcome was recorded.
+
+    ``daily`` None (the table is missing) gives an ``unknown`` gate that never passes.
 
     Counts whole UTC days back from yesterday while a day has matches and none of
     ``IDENTITY_GATE_FAILURES``; a day without comparisons stops the count (no evidence).
     """
+    if daily is None:
+        return {
+            "status": "unknown",
+            "days": 0,
+            "required": IDENTITY_GATE_DAYS,
+            "passed": False,
+            "last_failure_day": None,
+            "clean_through": None,
+            "reason": "table platform.identity_shadow_daily missing or not readable (migration 0013)",
+        }
     if not daily:
         return None
 
@@ -207,6 +230,7 @@ def identity_gate(
     else:
         last_day = today + timedelta(days=IDENTITY_GATE_DAYS - days - 1)
     return {
+        "status": "passed" if days >= IDENTITY_GATE_DAYS else "counting",
         "days": days,
         "required": IDENTITY_GATE_DAYS,
         "passed": days >= IDENTITY_GATE_DAYS,
@@ -392,13 +416,15 @@ def evaluate(
             for o in ("shadow_error", "unreachable", "invalid_response", "error")
         )
         incidents = counts.get("incident", 0)
-        if decided or errors or incidents:
+        lost = counts.get("write_failed", 0)
+        if decided or errors or incidents or lost:
             findings.append(
                 Finding(
                     "identity_gate_reset",
                     "warn",
                     f"{day}: {decided} decision mismatches, {errors} identity errors,"
-                    f" {incidents} recorded incidents; the {IDENTITY_GATE_DAYS}-day count restarts",
+                    f" {incidents} recorded incidents, {lost} failed counter writes;"
+                    f" the {IDENTITY_GATE_DAYS}-day count restarts",
                 )
             )
 
@@ -428,7 +454,7 @@ def run(
     findings, down_since = evaluate(
         current, state.get("snapshot"), probe(api), state.get("api_down_since"), now
     )
-    gate = identity_gate(current.get("identity_shadow_daily") or {}, now.date())
+    gate = identity_gate(current.get("identity_shadow_daily", {}), now.date())
     announced = bool(state.get("identity_gate_announced"))
     if gate and gate["passed"] and not announced:
         findings.append(
@@ -464,6 +490,8 @@ def run(
 
 
 def gate_line(gate: dict[str, Any]) -> str:
+    if gate.get("status") == "unknown":
+        return f"identity gate: unknown ({gate['reason']})"
     if gate["passed"]:
         return f"identity gate: PASS ({gate['days']} clean days through {gate['clean_through']})"
     return (

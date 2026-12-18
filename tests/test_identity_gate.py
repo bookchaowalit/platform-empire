@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from collections import Counter
 from datetime import UTC, date, datetime, timedelta
 
 import httpx
@@ -10,7 +11,7 @@ import psycopg
 import pytest
 from platform_api.identity_shadow import IdentityShadow, record_outcome
 
-from empire_platform.monitor import evaluate, identity_gate, run, snapshot
+from empire_platform.monitor import evaluate, gate_line, identity_gate, run, snapshot
 
 TODAY = date(2026, 12, 18)
 
@@ -38,6 +39,7 @@ def test_gate_counts_clean_days_back_from_yesterday():
     daily = days(TODAY - timedelta(days=5), 5, match=600)
     gate = identity_gate(daily, TODAY)
     assert gate == {
+        "status": "counting",
         "days": 5,
         "required": 14,
         "passed": False,
@@ -53,7 +55,14 @@ def test_gate_restarts_after_a_failure_and_needs_traffic():
     assert identity_gate(daily, TODAY)["last_failure_day"] == "2026-12-12"
     del daily["2026-12-15"]  # no comparisons that day: no evidence
     assert identity_gate(daily, TODAY)["days"] == 2
-    for outcome in ("mismatch", "unreachable", "invalid_response", "error", "incident"):
+    for outcome in (
+        "mismatch",
+        "unreachable",
+        "invalid_response",
+        "error",
+        "incident",
+        "write_failed",
+    ):
         broken = days(TODAY - timedelta(days=3), 3, match=600)
         broken["2026-12-17"][outcome] = 1
         assert identity_gate(broken, TODAY)["days"] == 0
@@ -95,30 +104,58 @@ def test_failures_yesterday_or_today_warn():
     assert "2026-12-17: 0 decision mismatches, 3 identity errors" in findings[0].detail
 
 
+def add(conn, day, outcome, n):
+    conn.execute(
+        "SELECT platform.add_identity_shadow_counts(%s, %s, %s)", (day, outcome, n)
+    )
+
+
 def test_only_tasks_api_counts_and_only_the_monitor_reads(cluster, clean_counts):
+    today = datetime.now(UTC).date()
     with cluster.connect("tasks_api") as conn:
-        conn.execute("SELECT platform.record_identity_shadow('match')")
-        conn.execute("SELECT platform.record_identity_shadow('match')")
-        conn.execute("SELECT platform.record_identity_shadow('shadow_error')")
+        add(conn, today, "match", 2)
+        add(conn, today - timedelta(days=1), "match", 5)
+        add(conn, today, "shadow_error", 1)
         conn.commit()
-        with pytest.raises(psycopg.errors.InsufficientPrivilege):
-            conn.execute("SELECT * FROM platform.identity_shadow_daily")
-        conn.rollback()
-        with pytest.raises(psycopg.errors.CheckViolation):
-            conn.execute("SELECT platform.record_identity_shadow('forged')")
-        conn.rollback()
+        for query, params, error in (
+            (
+                "SELECT * FROM platform.identity_shadow_daily",
+                (),
+                "InsufficientPrivilege",
+            ),
+            (
+                "SELECT platform.record_identity_shadow('match')",
+                (),
+                "InsufficientPrivilege",
+            ),
+        ):
+            with pytest.raises(getattr(psycopg.errors, error)):
+                conn.execute(query, params)
+            conn.rollback()
+        for day, outcome, n in (
+            (today, "forged", 1),
+            (today, "match", 0),
+            (today + timedelta(days=1), "match", 1),
+            (today - timedelta(days=8), "match", 1),
+        ):
+            with pytest.raises(psycopg.errors.CheckViolation):
+                add(conn, day, outcome, n)
+            conn.rollback()
     for role in ("platform_api", "identity_api", "platform_monitor"):
         with cluster.connect(role) as conn:
             with pytest.raises(psycopg.errors.InsufficientPrivilege):
-                conn.execute("SELECT platform.record_identity_shadow('match')")
+                add(conn, today, "match", 1)
             conn.rollback()
     with cluster.connect("platform_monitor") as conn:
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             conn.execute("UPDATE platform.identity_shadow_daily SET n = 0")
         conn.rollback()
-    today = datetime.now(UTC).date().isoformat()
+    with cluster.connect("empire_migrator") as conn:  # the operator's incident marker
+        conn.execute("SELECT platform.record_identity_shadow('incident')")
+        conn.commit()
     assert snapshot(cluster)["identity_shadow_daily"] == {
-        today: {"match": 2, "shadow_error": 1}
+        (today - timedelta(days=1)).isoformat(): {"match": 5},
+        today.isoformat(): {"match": 2, "shadow_error": 1, "incident": 1},
     }
 
 
@@ -155,6 +192,122 @@ def test_mirror_counts_every_outcome(cluster, clean_counts):
         "unreachable": 1,
         "invalid_response": 1,
     }
+
+
+def ok_mirror(**kwargs):
+    return IdentityShadow(
+        "https://identity.test/v1/authz/decide",
+        httpx.Client(
+            transport=httpx.MockTransport(
+                lambda _: httpx.Response(
+                    200, json={"decision": "allow", "reason": "allowed"}
+                )
+            )
+        ),
+        **kwargs,
+    )
+
+
+def test_a_full_queue_never_writes_on_the_request_thread():
+    import threading
+
+    release = threading.Event()
+    writes = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        release.wait(5)
+        return httpx.Response(200, json={"decision": "allow", "reason": "allowed"})
+
+    def writer(counts):
+        writes.append((threading.current_thread().name, dict(counts)))
+
+    shadow = IdentityShadow(
+        "https://identity.test/v1/authz/decide",
+        httpx.Client(transport=httpx.MockTransport(handler)),
+        queue_size=2,
+        record=writer,
+    )
+    for _ in range(10):
+        shadow({"action": "a.b:read"}, "Bearer t", None, "allow", "allowed")
+    assert shadow.dropped >= 7
+    assert writes == []  # dropping only counted in memory
+    release.set()
+    shadow._queue.join()
+    assert writes
+    assert {name for name, _ in writes} == {"identity-shadow"}
+    totals = Counter()
+    for _, counts in writes:
+        totals.update({outcome: n for (_, outcome), n in counts.items()})
+    assert totals["dropped"] == shadow.dropped
+    assert totals["match"] == 10 - shadow.dropped
+
+
+def test_a_failed_write_is_kept_and_marks_the_day(caplog):
+    attempts = []
+
+    def writer(counts):
+        attempts.append(dict(counts))
+        if len(attempts) == 1:
+            raise psycopg.OperationalError("database down")
+
+    mirror = ok_mirror(start=False, record=writer)
+    today = datetime.now(UTC).date()
+    with caplog.at_level(logging.INFO, logger="platform_api.identity_shadow"):
+        mirror({"action": "a.b:read"}, "Bearer t", None, "allow", "allowed")
+        mirror({"action": "a.b:read"}, "Bearer t", None, "allow", "allowed")
+    assert attempts == [
+        {(today, "match"): 1},
+        {(today, "match"): 2, (today, "write_failed"): 1},
+    ]
+    assert "record_failed error=OperationalError" in caplog.text
+    assert "record_recovered" in caplog.text
+    daily = {today.isoformat(): {"match": 2, "write_failed": 1}}
+    assert identity_gate(daily, today + timedelta(days=1))["days"] == 0
+
+
+def test_mirror_serves_before_the_migration_and_catches_up(cluster, clean_counts):
+    """tasks-api may deploy before migration 0013: counting fails, the mirror goes on."""
+    superuser(
+        cluster,
+        "ALTER FUNCTION platform.add_identity_shadow_counts(date, text, bigint)"
+        " RENAME TO add_identity_shadow_counts_hidden",
+    )
+    try:
+        mirror = ok_mirror(
+            start=False, record=record_outcome(lambda: cluster.connect("tasks_api"))
+        )
+        mirror({"action": "a.b:read"}, "Bearer t", None, "allow", "allowed")
+        assert mirror.flush() is False
+    finally:
+        superuser(
+            cluster,
+            "ALTER FUNCTION platform.add_identity_shadow_counts_hidden(date, text, bigint)"
+            " RENAME TO add_identity_shadow_counts",
+        )
+    assert mirror.flush() is True
+    today = datetime.now(UTC).date().isoformat()
+    counts = snapshot(cluster)["identity_shadow_daily"][today]
+    assert counts["match"] == 1
+    assert counts["write_failed"] >= 1
+
+
+def test_monitor_without_the_table_reports_the_gate_unknown(cluster, tmp_path):
+    superuser(
+        cluster,
+        "ALTER TABLE platform.identity_shadow_daily RENAME TO identity_shadow_daily_hidden",
+    )
+    try:
+        report = run(cluster, None, tmp_path)
+    finally:
+        superuser(
+            cluster,
+            "ALTER TABLE platform.identity_shadow_daily_hidden RENAME TO identity_shadow_daily",
+        )
+    assert report["identity_gate"]["status"] == "unknown"
+    assert report["identity_gate"]["passed"] is False
+    assert "outbox" in report["snapshot"]  # the other checks still ran
+    assert "cell_executions" in report["snapshot"]
+    assert gate_line(report["identity_gate"]).startswith("identity gate: unknown")
 
 
 def test_counting_failure_never_stops_the_mirror(caplog):
