@@ -72,6 +72,7 @@ FLUSH_SECONDS = 5.0
 KEEP_DAYS = 7
 Counts = dict[tuple[date, str], int]
 _UNSAFE = re.compile(r"[^a-z0-9_.:-]")
+_KEY = re.compile(r"[A-Za-z0-9_.~-]+")
 
 
 def _code(value: object) -> str:
@@ -105,9 +106,13 @@ def mirror_key(raw: str | None) -> str | None:
     """The key that marks mirrored requests for identity, or None when unset."""
     if raw is None or not raw.strip():
         return None
-    if len(raw.strip()) < 32:
-        raise SystemExit("IDENTITY_SHADOW_MIRROR_KEY must be at least 32 characters")
-    return raw.strip()
+    key = raw.strip()
+    # Header-safe only: httpx would refuse a bad value per request and quote it in the error it raises.
+    if len(key) < 32 or not _KEY.fullmatch(key):
+        raise SystemExit(
+            "IDENTITY_SHADOW_MIRROR_KEY must be at least 32 characters of A-Z a-z 0-9 _ - . ~"
+        )
+    return key
 
 
 def _today() -> date:

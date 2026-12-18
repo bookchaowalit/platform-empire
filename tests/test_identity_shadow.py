@@ -207,8 +207,9 @@ def test_mirror_key_must_be_long_enough():
     assert mirror_key(None) is None
     assert mirror_key("  ") is None
     assert mirror_key("k" * 32) == "k" * 32
-    with pytest.raises(SystemExit):
-        mirror_key("short")
+    for bad in ("short", "k" * 20 + "\n" + "k" * 20, "k" * 31 + " k", "k" * 32 + "é"):
+        with pytest.raises(SystemExit):
+            mirror_key(bad)
 
 
 def test_shadow_url_requires_https():
