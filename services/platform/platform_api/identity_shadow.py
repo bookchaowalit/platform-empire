@@ -8,6 +8,10 @@ compares the two answers. The caller never waits for it and never sees its
 answer; when the queue is full the comparison is dropped (and counted), so a
 slow identity service can never take request threads away from this process.
 
+When ``IDENTITY_SHADOW_MIRROR_KEY`` is set, each mirrored request carries it in
+``x-identity-shadow-key``, so identity in ``record`` mode answers it without
+recording it a second time (CANARY-AND-ROLLBACK P2 in platform-identity).
+
 The log line carries the action, both decisions and reasons only: no token,
 resource id, actor, or workspace. Turn the mirror off by unsetting
 ``IDENTITY_SHADOW_URL`` (rollback for this step).
@@ -97,6 +101,15 @@ def shadow_url(raw: str | None) -> str | None:
     return f"{base}/v1/authz/decide"
 
 
+def mirror_key(raw: str | None) -> str | None:
+    """The key that marks mirrored requests for identity, or None when unset."""
+    if raw is None or not raw.strip():
+        return None
+    if len(raw.strip()) < 32:
+        raise SystemExit("IDENTITY_SHADOW_MIRROR_KEY must be at least 32 characters")
+    return raw.strip()
+
+
 def _today() -> date:
     return datetime.now(UTC).date()
 
@@ -127,8 +140,10 @@ class IdentityShadow:
         start: bool = True,
         queue_size: int = QUEUE_SIZE,
         record: Callable[[Counts], None] | None = None,
+        key: str | None = None,
     ) -> None:
         self.url = url
+        self._key = key
         self._write = record
         self._pending: Counter[tuple[date, str]] = Counter()
         self._lock = threading.Lock()
@@ -247,6 +262,8 @@ class IdentityShadow:
         headers = {"Authorization": authorization or ""}
         if channel is not None:
             headers["x-empire-channel"] = channel
+        if self._key is not None:
+            headers["x-identity-shadow-key"] = self._key
         try:
             response = self.client.post(self.url, json=body, headers=headers)
         except httpx.HTTPError as exc:

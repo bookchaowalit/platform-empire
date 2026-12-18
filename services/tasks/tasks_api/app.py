@@ -2195,6 +2195,7 @@ def main() -> None:
     from platform_api.identity_shadow import (
         IdentityShadow,
         enable_logging,
+        mirror_key,
         record_outcome,
         shadow_url,
     )
@@ -2223,7 +2224,9 @@ def main() -> None:
             extra_public_key_pems=config.main_public_key_pems[1:],
         ),
         identity_shadow=IdentityShadow(
-            mirror_url, record=record_outcome(lambda: cluster.connect("tasks_api"))
+            mirror_url,
+            record=record_outcome(lambda: cluster.connect("tasks_api")),
+            key=mirror_key(os.environ.get("IDENTITY_SHADOW_MIRROR_KEY")),
         )
         if mirror_url
         else None,
