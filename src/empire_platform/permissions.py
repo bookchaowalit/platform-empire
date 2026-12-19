@@ -461,6 +461,10 @@ PLATFORM_SHARED_SCOPES: dict[str, str] = {
     "credits:topup": "credits.topup:write",
     "credits:admin": "credits.admin:write",
     "credits:grant": "credits.grant:write",
+    # credits-api usage ingestion (record only, no charge; platform-credits migration 005, 2026-12-18). Writer:
+    # a product's identity service client (first: thai-business-api); reader: the owner or a credits admin.
+    "credits:usage-write": "credits.usage:write",
+    "credits:usage-read": "credits.usage:read",
 }
 
 for _service in (

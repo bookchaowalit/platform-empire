@@ -89,6 +89,8 @@ def test_scopes_the_services_check_are_all_mapped():
         "credits:topup",
         "credits:admin",
         "credits:grant",
+        "credits:usage-write",
+        "credits:usage-read",
     }
     assert set(PLATFORM_SHARED_SCOPES) == expected
 
@@ -108,4 +110,6 @@ def test_credits_owner_permissions():
         "credits.hold-any:write",
         "credits.hold:write",
         "credits.topup:write",
+        "credits.usage:read",
+        "credits.usage:write",
     )
