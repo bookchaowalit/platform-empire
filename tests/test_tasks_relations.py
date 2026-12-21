@@ -779,6 +779,115 @@ def test_role_decisions_from_put_and_patch_follow_the_event_contract(setup, clus
     ]
 
 
+def test_decision_history_keeps_earlier_reviews_and_outlives_the_task(setup, cluster):
+    client, headers, owner, _made, ids = setup
+    router = headers(sub=ids["bot"], delegation=ids["router"])
+    registry = "docs/ROLES.yaml"
+    task = client.post(
+        "/v1/tasks", json={"title": "Queue: reviewed before events"}, headers=owner
+    ).json()
+    path = f"/v1/tasks/{task['id']}/role-suggestions"
+
+    def history():
+        response = client.get(
+            "/v1/decision-queue",
+            params={"task": task["number"], "status": "decided"},
+            headers=owner,
+        )
+        assert response.status_code == 200, response.text
+        return response.json()["items"]
+
+    def decisions():
+        return sorted((i["role_id"], i["decision"]) for i in history())
+
+    # Reviews from before decision events were written: the row holds the only record.
+    earlier = [
+        ("role.p", "accepted"),
+        ("role.q", "accepted"),
+        ("role.r", "dismissed"),
+        ("role.s", "accepted"),
+    ]
+    for role, status in earlier:
+        made = client.put(
+            path,
+            headers=router,
+            json={
+                "role_id": role,
+                "source_registry": registry,
+                "confidence": "high",
+                "match_reason": f"names {role}",
+                "review_status": status,
+            },
+        )
+        assert made.json() == {"outcome": "created"}
+    with cluster.connect("postgres") as conn:
+        conn.execute("DELETE FROM tasks.outbox WHERE subject = %s", (task["urn"],))
+        conn.commit()
+    assert decisions() == earlier
+    decided_at = {i["role_id"]: i["updated_at"] for i in history()}
+
+    # Reopened, decided again, withdrawn: the earlier decision stays each time.
+    def review(role, status):
+        done = client.patch(
+            path,
+            headers=router,
+            json={
+                "role_id": role,
+                "source_registry": registry,
+                "review_status": status,
+            },
+        )
+        assert done.json() == {"outcome": "updated"}, done.text
+
+    review("role.p", "suggested")
+    assert decisions() == earlier
+    # The event written late carries the time of the decision.
+    kept = {i["role_id"]: i["updated_at"] for i in history()}
+    assert kept["role.p"] == decided_at["role.p"]
+    review("role.q", "dismissed")
+    assert decisions() == sorted([*earlier, ("role.q", "dismissed")])
+    withdrawn = client.delete(
+        path, params={"role_id": "role.r", "source_registry": registry}, headers=router
+    )
+    assert withdrawn.json() == {"outcome": "removed"}
+    assert decisions() == sorted([*earlier, ("role.q", "dismissed")])
+    review("role.p", "accepted")  # the late event is written once
+    everything = sorted([*earlier, ("role.p", "accepted"), ("role.q", "dismissed")])
+    assert decisions() == everything
+
+    # Deleting the task keeps every decision, also the one (role.s) nothing touched before.
+    before = history()
+    deleted = client.delete(f"/v1/tasks/{task['id']}", headers=owner)
+    assert deleted.status_code == 204, deleted.text
+    after = history()
+    assert decisions() == everything
+    assert sorted(i["id"] for i in after if i["role_id"] != "role.s") == sorted(
+        i["id"] for i in before if i["role_id"] != "role.s"
+    )
+    assert {
+        (i["task_id"], i["task_number"], i["task_title"], i["task_urn"]) for i in after
+    } == {(task["id"], task["number"], task["title"], task["urn"])}
+    pending = client.get(
+        "/v1/decision-queue", params={"task": task["number"]}, headers=owner
+    )
+    assert pending.json()["items"] == []
+
+    with cluster.connect("postgres") as conn:
+        events = [
+            json.loads(row[0])
+            for row in conn.execute(
+                "SELECT row_to_json(o)::text FROM tasks.outbox o WHERE subject = %s",
+                (task["urn"],),
+            )
+        ]
+    contract = Path(__file__).parents[1] / "contracts/tasks/v1/event.schema.json"
+    checker = Draft202012Validator(
+        json.loads(contract.read_text(encoding="utf-8")), format_checker=FormatChecker()
+    )
+    for event in events:
+        checker.validate(event)
+
+
 def test_decision_queue_is_closed_to_other_workspaces_and_callers_without_read(setup):
     client, headers, owner, _made, ids = setup
     task = client.post(

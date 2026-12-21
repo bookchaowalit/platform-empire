@@ -165,6 +165,15 @@
             },
             "match_reason": {
               "type": "string"
+            },
+            "task_number": {
+              "type": "integer",
+              "description": "The task's number, so the decision can be shown after the task is deleted."
+            },
+            "decided_at": {
+              "type": "string",
+              "format": "date-time",
+              "description": "Set when the event was written later than the decision (a review from before these events)."
             }
           },
           "additionalProperties": false

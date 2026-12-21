@@ -427,8 +427,13 @@ def record_decision(
     review_status: str,
     source_registry: str,
     match_reason: str,
+    task_number: int | None,
+    decided_at: datetime | None = None,
 ) -> None:
-    """Put a role review decision in the event payload: the decision queue reads its history from there."""
+    """Put a role review decision in the event payload: the decision queue reads its history from there.
+
+    The task number goes with it (the title and status are in every event), so the history
+    can still be shown after the task is deleted."""
     if review_status != "suggested":
         extra["decision"] = {
             "suggestion_id": str(suggestion_id),
@@ -436,6 +441,10 @@ def record_decision(
             "source_registry": source_registry,
             "match_reason": match_reason,
         }
+        if task_number is not None:
+            extra["decision"]["task_number"] = task_number
+        if decided_at is not None:
+            extra["decision"]["decided_at"] = decided_at.isoformat()
 
 
 def urn(task_id: uuid.UUID) -> str:
@@ -1142,6 +1151,47 @@ def create_app(
         assert after is not None
         return after
 
+    def keep_decisions(
+        conn: psycopg.Connection[DictRow],
+        caller: Principal,
+        execution: uuid.UUID,
+        before: dict[str, Any],
+        suggestion_id: uuid.UUID | None = None,
+    ) -> None:
+        """Write the decision event of reviews that have none, before their row changes or goes.
+
+        A review decided before decision events were written exists only in its row; the
+        decision queue would lose it when the row is reopened, decided again or removed."""
+        rows = conn.execute(
+            "SELECT s.id, s.role_id, s.review_status, s.source_registry, s.match_reason, s.updated_at"
+            " FROM tasks.task_role_suggestions s WHERE s.task_id = %s AND (%s::uuid IS NULL OR s.id = %s)"
+            " AND s.review_status <> 'suggested' AND NOT EXISTS (SELECT 1 FROM tasks.outbox o"
+            " WHERE o.type = 'tasks.task.role-suggested'"
+            " AND o.payload->'decision'->>'suggestion_id' = s.id::text) ORDER BY s.id",
+            (before["id"], suggestion_id, suggestion_id),
+        ).fetchall()
+        for row in rows:
+            extra: dict[str, Any] = {"role_id": row["role_id"]}
+            record_decision(
+                extra,
+                row["id"],
+                row["review_status"],
+                row["source_registry"],
+                row["match_reason"],
+                before["legacy_id"],
+                decided_at=row["updated_at"],
+            )
+            emit(
+                conn,
+                caller,
+                execution,
+                "role-suggested",
+                before["id"],
+                before,
+                before,
+                extra,
+            )
+
     @app.patch(
         "/v1/tasks/{task_id}",
         response_model=Task,
@@ -1225,6 +1275,7 @@ def create_app(
         x_empire_approval: Annotated[uuid.UUID | None, Header()] = None,
     ) -> Response:
         def apply(conn, before, execution):
+            keep_decisions(conn, caller, execution, before)
             conn.execute("DELETE FROM tasks.tasks WHERE id = %s", (task_id,))
 
         change(
@@ -1827,6 +1878,8 @@ def create_app(
                 ).fetchone()
                 outcome["value"] = "created"
             elif current != wanted:
+                if wanted["review_status"] != current["review_status"]:
+                    keep_decisions(conn, caller, execution, before, found["id"])
                 conn.execute(
                     "UPDATE tasks.task_role_suggestions SET confidence = %s, match_reason = %s, review_status = %s,"
                     " updated_at = now() WHERE task_id = %s AND role_id = %s AND source_registry = %s",
@@ -1850,6 +1903,7 @@ def create_app(
                     wanted["review_status"],
                     body.source_registry,
                     body.match_reason,
+                    before["legacy_id"],
                 )
             return before
 
@@ -1884,12 +1938,10 @@ def create_app(
 
         def apply(conn, before, execution):
             row = conn.execute(
-                "UPDATE tasks.task_role_suggestions SET review_status = %s, updated_at = now()"
+                "SELECT id, match_reason FROM tasks.task_role_suggestions"
                 " WHERE task_id = %s AND role_id = %s AND source_registry = %s"
-                " AND (%s::text IS NULL OR review_status = %s) AND review_status <> %s"
-                " RETURNING id, match_reason",
+                " AND (%s::text IS NULL OR review_status = %s) AND review_status <> %s FOR UPDATE",
                 (
-                    body.review_status,
                     task_id,
                     body.role_id,
                     body.source_registry,
@@ -1899,12 +1951,18 @@ def create_app(
                 ),
             ).fetchone()
             if row:
+                keep_decisions(conn, caller, execution, before, row["id"])
+                conn.execute(
+                    "UPDATE tasks.task_role_suggestions SET review_status = %s, updated_at = now() WHERE id = %s",
+                    (body.review_status, row["id"]),
+                )
                 record_decision(
                     extra,
                     row["id"],
                     body.review_status,
                     body.source_registry,
                     row["match_reason"],
+                    before["legacy_id"],
                 )
             outcome["value"] = "updated" if row else "unchanged"
             return before
@@ -1940,10 +1998,16 @@ def create_app(
 
         def apply(conn, before, execution):
             row = conn.execute(
-                "DELETE FROM tasks.task_role_suggestions WHERE task_id = %s AND role_id = %s AND source_registry = %s"
-                " AND (%s::text IS NULL OR review_status = %s) RETURNING id",
+                "SELECT id FROM tasks.task_role_suggestions WHERE task_id = %s AND role_id = %s"
+                " AND source_registry = %s AND (%s::text IS NULL OR review_status = %s) FOR UPDATE",
                 (task_id, role_id, source_registry, only_status, only_status),
             ).fetchone()
+            if row:
+                keep_decisions(conn, caller, execution, before, row["id"])
+                conn.execute(
+                    "DELETE FROM tasks.task_role_suggestions WHERE id = %s",
+                    (row["id"],),
+                )
             outcome["value"] = "removed" if row else "absent"
             return before
 
@@ -1979,8 +2043,9 @@ def create_app(
         Read only: it answers from the rows as they are, grants nothing and performs none of the
         requested actions. Every role review decision stays in the history (`decided`), one item
         per decision, read from the event written with it: reopening or withdrawing the suggestion
-        does not remove it. A decision made before those events were written shows for as long as
-        it is the suggestion's current status. A blocked task has no history here, it leaves the
+        does not remove it, and neither does deleting the task (the item then shows the task as
+        it was at the decision). A decision made before those events were written gets its event
+        when its suggestion next changes or goes. A blocked task has no history here, it leaves the
         queue when its status changes.
         """
         precheck(caller, request_for(caller, "tasks.task:read", "*"), not_found=False)
@@ -2001,22 +2066,26 @@ def create_app(
                 "SELECT 'role-review', (o.payload->'decision'->>'suggestion_id') || '@' || o.id::text, 'decided',"
                 " o.payload->'decision'->>'review_status', 'review-role-suggestion',"
                 " o.payload->'decision'->>'match_reason', o.payload->'decision'->>'source_registry',"
-                " o.payload->>'role_id', t.id, t.legacy_id, t.title, t.status, o.occurred_at, t.archived_at"
-                " FROM tasks.outbox o JOIN tasks.tasks t ON o.subject = 'empire:tasks:task:' || t.id::text"
+                " o.payload->>'role_id', coalesce(t.id, substr(o.subject, 19)::uuid),"
+                " coalesce(t.legacy_id, (o.payload->'decision'->>'task_number')::bigint),"
+                " coalesce(t.title, o.payload->>'title'), coalesce(t.status, o.payload->>'status'),"
+                " coalesce((o.payload->'decision'->>'decided_at')::timestamptz, o.occurred_at), t.archived_at"
+                " FROM tasks.outbox o LEFT JOIN tasks.tasks t ON o.subject = 'empire:tasks:task:' || t.id::text"
                 " WHERE o.type = 'tasks.task.role-suggested' AND o.payload->'decision' IS NOT NULL"
+                " AND coalesce(t.legacy_id, (o.payload->'decision'->>'task_number')::bigint) IS NOT NULL"
                 " UNION ALL "
                 "SELECT 'blocked-task', t.id::text, 'pending', NULL, 'unblock-task', t.notes, t.external_url, NULL,"
                 " t.id, t.legacy_id, t.title, t.status, t.updated_at, t.archived_at"
                 " FROM tasks.tasks t WHERE t.status = 'blocked'"
                 ") q WHERE (%(status)s::text = 'all' OR q.status = %(status)s)"
                 " AND (%(kind)s::text IS NULL OR q.kind = %(kind)s)"
-                " AND (%(task)s::uuid IS NULL OR q.task_id = %(task)s)"
+                " AND (%(task)s::bigint IS NULL OR q.task_number = %(task)s)"
                 " AND (%(archived)s OR q.archived_at IS NULL)"
                 " ORDER BY q.task_number, q.kind, q.row_id OFFSET %(offset)s LIMIT %(limit)s",
                 {
                     "status": status,
                     "kind": kind,
-                    "task": by_number(conn, task),
+                    "task": task,
                     "archived": include_archived,
                     "offset": offset,
                     "limit": limit,
