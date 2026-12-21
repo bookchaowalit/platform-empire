@@ -839,6 +839,22 @@ def test_decision_history_keeps_earlier_reviews_and_outlives_the_task(setup, clu
         )
         assert done.json() == {"outcome": "updated"}, done.text
 
+    # A resync with new evidence keeps the reason and time the decision was made with.
+    resynced = client.put(
+        path,
+        headers=router,
+        json={
+            "role_id": "role.s",
+            "source_registry": registry,
+            "confidence": "low",
+            "match_reason": "resynced",
+        },
+    )
+    assert resynced.json() == {"outcome": "updated"}
+    assert [
+        (i["reason"], i["updated_at"]) for i in history() if i["role_id"] == "role.s"
+    ] == [("names role.s", decided_at["role.s"])]
+
     review("role.p", "suggested")
     assert decisions() == earlier
     # The event written late carries the time of the decision.

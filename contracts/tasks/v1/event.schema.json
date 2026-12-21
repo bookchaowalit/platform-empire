@@ -81,6 +81,10 @@
         "deleted": {
           "type": "boolean"
         },
+        "task_number": {
+          "type": "integer",
+          "description": "deleted: the task's number, so its recorded role decisions can still be shown."
+        },
         "title": {
           "type": "string"
         },
@@ -165,10 +169,6 @@
             },
             "match_reason": {
               "type": "string"
-            },
-            "task_number": {
-              "type": "integer",
-              "description": "The task's number, so the decision can be shown after the task is deleted."
             },
             "decided_at": {
               "type": "string",

@@ -427,13 +427,9 @@ def record_decision(
     review_status: str,
     source_registry: str,
     match_reason: str,
-    task_number: int | None,
     decided_at: datetime | None = None,
 ) -> None:
-    """Put a role review decision in the event payload: the decision queue reads its history from there.
-
-    The task number goes with it (the title and status are in every event), so the history
-    can still be shown after the task is deleted."""
+    """Put a role review decision in the event payload: the decision queue reads its history from there."""
     if review_status != "suggested":
         extra["decision"] = {
             "suggestion_id": str(suggestion_id),
@@ -441,8 +437,6 @@ def record_decision(
             "source_registry": source_registry,
             "match_reason": match_reason,
         }
-        if task_number is not None:
-            extra["decision"]["task_number"] = task_number
         if decided_at is not None:
             extra["decision"]["decided_at"] = decided_at.isoformat()
 
@@ -1178,7 +1172,6 @@ def create_app(
                 row["review_status"],
                 row["source_registry"],
                 row["match_reason"],
-                before["legacy_id"],
                 decided_at=row["updated_at"],
             )
             emit(
@@ -1274,8 +1267,13 @@ def create_app(
         task_id: uuid.UUID,
         x_empire_approval: Annotated[uuid.UUID | None, Header()] = None,
     ) -> Response:
+        # The number stays in the event: the decision queue shows a deleted task's history with it.
+        extra: dict[str, Any] = {}
+
         def apply(conn, before, execution):
             keep_decisions(conn, caller, execution, before)
+            if before["legacy_id"] is not None:
+                extra["task_number"] = before["legacy_id"]
             conn.execute("DELETE FROM tasks.tasks WHERE id = %s", (task_id,))
 
         change(
@@ -1285,6 +1283,7 @@ def create_app(
             "deleted",
             apply,
             approval=x_empire_approval,
+            extra=extra,
         )
         return Response(status_code=204)
 
@@ -1878,8 +1877,7 @@ def create_app(
                 ).fetchone()
                 outcome["value"] = "created"
             elif current != wanted:
-                if wanted["review_status"] != current["review_status"]:
-                    keep_decisions(conn, caller, execution, before, found["id"])
+                keep_decisions(conn, caller, execution, before, found["id"])
                 conn.execute(
                     "UPDATE tasks.task_role_suggestions SET confidence = %s, match_reason = %s, review_status = %s,"
                     " updated_at = now() WHERE task_id = %s AND role_id = %s AND source_registry = %s",
@@ -1903,7 +1901,6 @@ def create_app(
                     wanted["review_status"],
                     body.source_registry,
                     body.match_reason,
-                    before["legacy_id"],
                 )
             return before
 
@@ -1962,7 +1959,6 @@ def create_app(
                     body.review_status,
                     body.source_registry,
                     row["match_reason"],
-                    before["legacy_id"],
                 )
             outcome["value"] = "updated" if row else "unchanged"
             return before
@@ -2067,12 +2063,14 @@ def create_app(
                 " o.payload->'decision'->>'review_status', 'review-role-suggestion',"
                 " o.payload->'decision'->>'match_reason', o.payload->'decision'->>'source_registry',"
                 " o.payload->>'role_id', coalesce(t.id, substr(o.subject, 19)::uuid),"
-                " coalesce(t.legacy_id, (o.payload->'decision'->>'task_number')::bigint),"
+                " coalesce(t.legacy_id, (d.payload->>'task_number')::bigint),"
                 " coalesce(t.title, o.payload->>'title'), coalesce(t.status, o.payload->>'status'),"
                 " coalesce((o.payload->'decision'->>'decided_at')::timestamptz, o.occurred_at), t.archived_at"
                 " FROM tasks.outbox o LEFT JOIN tasks.tasks t ON o.subject = 'empire:tasks:task:' || t.id::text"
+                " LEFT JOIN tasks.outbox d ON t.id IS NULL AND d.subject = o.subject"
+                " AND d.type = 'tasks.task.deleted' AND d.payload->>'task_number' IS NOT NULL"
                 " WHERE o.type = 'tasks.task.role-suggested' AND o.payload->'decision' IS NOT NULL"
-                " AND coalesce(t.legacy_id, (o.payload->'decision'->>'task_number')::bigint) IS NOT NULL"
+                " AND coalesce(t.legacy_id, (d.payload->>'task_number')::bigint) IS NOT NULL"
                 " UNION ALL "
                 "SELECT 'blocked-task', t.id::text, 'pending', NULL, 'unblock-task', t.notes, t.external_url, NULL,"
                 " t.id, t.legacy_id, t.title, t.status, t.updated_at, t.archived_at"
