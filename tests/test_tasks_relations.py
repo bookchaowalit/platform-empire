@@ -6,12 +6,15 @@ workspace and the narrow write permissions.
 
 from __future__ import annotations
 
+import json
 import uuid
 from datetime import date, timedelta
+from pathlib import Path
 
 import pytest
 from conftest import add_member, create_workspace, delegate
 from fastapi.testclient import TestClient
+from jsonschema import Draft202012Validator, FormatChecker
 from tasks_api.app import create_app
 from tasks_api.auth import TokenVerifier
 
@@ -715,6 +718,65 @@ def test_decision_queue_lists_what_waits_for_a_person(setup, cluster):
     )
     assert moved.status_code == 200, moved.text
     assert queue(task=blocked["number"], status="all") == []
+
+
+def test_role_decisions_from_put_and_patch_follow_the_event_contract(setup, cluster):
+    client, headers, owner, _made, ids = setup
+    router = headers(sub=ids["bot"], delegation=ids["router"])
+    task = client.post(
+        "/v1/tasks", json={"title": "Queue: decided on arrival"}, headers=owner
+    ).json()
+    suggestion = {"role_id": "role.c", "source_registry": "docs/ROLES.yaml"}
+    path = f"/v1/tasks/{task['id']}/role-suggestions"
+    put = client.put(
+        path,
+        headers=router,
+        json={
+            **suggestion,
+            "confidence": "high",
+            "match_reason": "named in the title",
+            "review_status": "accepted",
+        },
+    )
+    assert put.json() == {"outcome": "created"}
+    patched = client.patch(
+        path, headers=router, json={**suggestion, "review_status": "dismissed"}
+    )
+    assert patched.json() == {"outcome": "updated"}
+    withdrawn = client.delete(path, params=suggestion, headers=router)
+    assert withdrawn.json() == {"outcome": "removed"}
+
+    with cluster.connect("postgres") as conn:
+        events = [
+            json.loads(row[0])
+            for row in conn.execute(
+                "SELECT row_to_json(o)::text FROM tasks.outbox o"
+                " WHERE subject = %s AND type = 'tasks.task.role-suggested' ORDER BY occurred_at, id",
+                (task["urn"],),
+            )
+        ]
+    contract = Path(__file__).parents[1] / "contracts/tasks/v1/event.schema.json"
+    schema = json.loads(contract.read_text(encoding="utf-8"))
+    checker = Draft202012Validator(schema, format_checker=FormatChecker())
+    for event in events:
+        checker.validate(event)
+    decisions = [event["payload"].get("decision") for event in events]
+    assert [d and d["review_status"] for d in decisions] == [
+        "accepted",
+        "dismissed",
+        None,
+    ]
+    assert decisions[0]["suggestion_id"] == decisions[1]["suggestion_id"]
+    history = client.get(
+        "/v1/decision-queue",
+        params={"task": task["number"], "status": "all"},
+        headers=owner,
+    ).json()["items"]
+    seen = sorted((i["decision"], i["reason"], i["evidence_ref"]) for i in history)
+    assert seen == [
+        ("accepted", "named in the title", "docs/ROLES.yaml"),
+        ("dismissed", "named in the title", "docs/ROLES.yaml"),
+    ]
 
 
 def test_decision_queue_is_closed_to_other_workspaces_and_callers_without_read(setup):

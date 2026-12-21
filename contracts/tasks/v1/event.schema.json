@@ -123,6 +123,51 @@
         },
         "channel": {
           "type": "string"
+        },
+        "role_id": {
+          "type": "string",
+          "description": "role-suggested: the role the suggestion names."
+        },
+        "review_status": {
+          "enum": [
+            "suggested",
+            "accepted",
+            "dismissed"
+          ],
+          "description": "role-suggested: the review status a review asked for."
+        },
+        "withdrawn": {
+          "type": "boolean",
+          "description": "role-suggested: the suggestion was withdrawn."
+        },
+        "decision": {
+          "type": "object",
+          "description": "role-suggested: present when the change decided the review (accepted or dismissed).",
+          "required": [
+            "suggestion_id",
+            "review_status",
+            "source_registry",
+            "match_reason"
+          ],
+          "properties": {
+            "suggestion_id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "review_status": {
+              "enum": [
+                "accepted",
+                "dismissed"
+              ]
+            },
+            "source_registry": {
+              "type": "string"
+            },
+            "match_reason": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
         }
       },
       "additionalProperties": false
