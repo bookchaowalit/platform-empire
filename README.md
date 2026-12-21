@@ -58,6 +58,17 @@ probe during cold start and schema changes before switching the Railway
 deployment check to `/readyz`. Use a separate authenticated smoke to verify
 authorization and a separate heartbeat to monitor the publisher.
 
+### Decision queue
+
+`GET /v1/decision-queue` (permission `tasks.task:read`) lists in one place what waits for a
+person, read from the existing rows: role suggestions to review (`role-review`) and tasks with
+status `blocked` (`blocked-task`). Each item has a stable `id` (`<kind>:<row id>`), the linked
+task, `requested_action`, `status` (`pending` or `decided`), `reason` and `evidence_ref`.
+Filters: `status` (`pending` by default; `decided` or `all` for the history of role reviews),
+`kind`, `task` (number), `include_archived`, `offset`, `limit`. It is read only: it grants
+nothing and performs none of the requested actions. A blocked task keeps no history here; it
+leaves the queue when its status changes.
+
 ## Recurring tasks
 
 `empire-recurring [--dry-run] [--until YYYY-MM-DD]` (`src/empire_platform/recurring.py`)

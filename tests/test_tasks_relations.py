@@ -518,3 +518,174 @@ def test_dependencies_are_idempotent_and_validated(setup):
         ).status_code
         == 403
     )
+
+
+def test_decision_queue_lists_what_waits_for_a_person(setup, cluster):
+    client, headers, owner, _made, ids = setup
+    router = headers(sub=ids["bot"], delegation=ids["router"])
+    reader = headers(sub=ids["bot"], delegation=ids["reader"])
+    registry = "docs/ROLE-TASK-ROUTING.yaml"
+
+    def new(**body):
+        made = client.post("/v1/tasks", json=body, headers=owner)
+        assert made.status_code == 201, made.text
+        return made.json()
+
+    routed = new(title="Queue: needs a role")
+    blocked = new(
+        title="Queue: stuck",
+        status="blocked",
+        notes="Pick the vendor",
+        external_url="https://example.test/issue/1",
+    )
+    for role in ("role.a", "role.b"):
+        client.put(
+            f"/v1/tasks/{routed['id']}/role-suggestions",
+            headers=router,
+            json={
+                "role_id": role,
+                "source_registry": registry,
+                "confidence": "high",
+                "match_reason": f"title names {role}",
+            },
+        )
+
+    def queue(caller=owner, **params):
+        response = client.get("/v1/decision-queue", params=params, headers=caller)
+        assert response.status_code == 200, response.text
+        return response.json()["items"]
+
+    def side_effects():
+        with cluster.connect("postgres") as conn:
+            return conn.execute(
+                "SELECT (SELECT count(*) FROM tasks.outbox), (SELECT count(*) FROM platform.executions),"
+                " (SELECT count(*) FROM platform.approvals), (SELECT count(*) FROM platform.delegations),"
+                " (SELECT max(version) FROM tasks.tasks WHERE id = ANY(%s::uuid[])),"
+                " (SELECT max(updated_at) FROM tasks.task_role_suggestions WHERE task_id = %s)",
+                ([routed["id"], blocked["id"]], routed["id"]),
+            ).fetchone()
+
+    before = side_effects()
+    mine = [routed["number"], blocked["number"]]
+    pending = [i for i in queue() if i["task_number"] in mine]
+    assert [
+        (i["kind"], i["status"], i["requested_action"], i["role_id"]) for i in pending
+    ] == [
+        ("role-review", "pending", "review-role-suggestion", "role.a"),
+        ("role-review", "pending", "review-role-suggestion", "role.b"),
+        ("blocked-task", "pending", "unblock-task", None),
+    ]
+    first, second, stuck = pending
+    assert first["reason"] == "title names role.a"
+    assert first["evidence_ref"] == registry
+    assert first["decision"] is None
+    assert (first["task_id"], first["task_urn"], first["task_title"]) == (
+        routed["id"],
+        routed["urn"],
+        "Queue: needs a role",
+    )
+    assert stuck == {
+        "id": f"blocked-task:{blocked['id']}",
+        "kind": "blocked-task",
+        "status": "pending",
+        "decision": None,
+        "requested_action": "unblock-task",
+        "reason": "Pick the vendor",
+        "evidence_ref": "https://example.test/issue/1",
+        "role_id": None,
+        "task_id": blocked["id"],
+        "task_urn": blocked["urn"],
+        "task_number": blocked["number"],
+        "task_title": "Queue: stuck",
+        "task_status": "blocked",
+        "updated_at": stuck["updated_at"],
+    }
+    # A delegated reader sees the same queue; filters narrow it.
+    assert [
+        i["id"] for i in queue(reader, task=routed["number"], kind="role-review")
+    ] == [first["id"], second["id"]]
+    assert [i["id"] for i in queue(kind="blocked-task", task=blocked["number"])] == [
+        stuck["id"]
+    ]
+    assert [i["id"] for i in queue(task=routed["number"], limit=1, offset=1)] == [
+        second["id"]
+    ]
+    assert queue(task=999_999_999) == []
+    assert queue(task=routed["number"], status="decided") == []
+    assert (
+        client.get(
+            "/v1/decision-queue", params={"status": "granted"}, headers=owner
+        ).status_code
+        == 422
+    )
+    # Reading the queue did nothing: no execution, event, approval, delegation, task or review change.
+    assert side_effects() == before
+
+    # A review keeps the identifier and moves the item from the queue to the history;
+    # a resync with new evidence keeps the identifier too.
+    client.patch(
+        f"/v1/tasks/{routed['id']}/role-suggestions",
+        headers=router,
+        json={
+            "role_id": "role.a",
+            "source_registry": registry,
+            "review_status": "dismissed",
+        },
+    )
+    client.put(
+        f"/v1/tasks/{routed['id']}/role-suggestions",
+        headers=router,
+        json={
+            "role_id": "role.b",
+            "source_registry": registry,
+            "confidence": "low",
+            "match_reason": "resynced",
+        },
+    )
+    assert [(i["id"], i["reason"]) for i in queue(task=routed["number"])] == [
+        (second["id"], "resynced")
+    ]
+    history = queue(task=routed["number"], status="decided")
+    assert [(i["id"], i["status"], i["decision"]) for i in history] == [
+        (first["id"], "decided", "dismissed")
+    ]
+    assert [i["id"] for i in queue(task=routed["number"], status="all")] == [
+        first["id"],
+        second["id"],
+    ]
+
+    # Archived tasks are left out unless asked for; a task that is no longer blocked leaves the queue.
+    archived = client.post(
+        f"/v1/tasks/{routed['id']}/archive", json={"reason": "done"}, headers=owner
+    )
+    assert archived.status_code == 200, archived.text
+    assert queue(task=routed["number"], status="all") == []
+    assert len(queue(task=routed["number"], status="all", include_archived=True)) == 2
+    moved = client.patch(
+        f"/v1/tasks/{blocked['id']}", json={"status": "in_progress"}, headers=owner
+    )
+    assert moved.status_code == 200, moved.text
+    assert queue(task=blocked["number"], status="all") == []
+
+
+def test_decision_queue_is_closed_to_other_workspaces_and_callers_without_read(setup):
+    client, headers, owner, _made, ids = setup
+    task = client.post(
+        "/v1/tasks",
+        json={"title": "Queue: private", "status": "blocked"},
+        headers=owner,
+    ).json()
+    mine = client.get(
+        "/v1/decision-queue", params={"task": task["number"]}, headers=owner
+    ).json()["items"]
+    assert [i["id"] for i in mine] == [f"blocked-task:{task['id']}"]
+    outsider = headers(sub=ids["other"].owner, workspace=ids["other"].id)
+    for params in ({}, {"status": "all"}, {"task": task["number"]}):
+        seen = client.get("/v1/decision-queue", params=params, headers=outsider)
+        assert (seen.status_code, seen.json()["items"]) == (200, []), params
+    # A member with no delegation holds no read permission; no token gets no answer at all.
+    assert (
+        client.get("/v1/decision-queue", headers=headers(sub=ids["bot"])).status_code
+        == 403
+    )
+    assert client.get("/v1/decision-queue").status_code == 401

@@ -333,6 +333,38 @@ class RoleSuggestionResult(BaseModel):
     outcome: Literal["created", "updated", "unchanged"]
 
 
+DecisionKind = Literal["role-review", "blocked-task"]
+
+
+class DecisionItem(BaseModel):
+    """One thing a person has to decide, read from the task and role-suggestion rows as they are."""
+
+    id: str = Field(
+        description="`<kind>:<row id>`: the same value for as long as the role suggestion or task row exists"
+    )
+    kind: DecisionKind
+    status: Literal["pending", "decided"]
+    decision: Literal["accepted", "dismissed"] | None
+    requested_action: Literal["review-role-suggestion", "unblock-task"]
+    reason: str | None = Field(
+        description="Role review: the suggestion's match reason. Blocked task: the task's notes"
+    )
+    evidence_ref: str | None = Field(
+        description="Role review: the source registry. Blocked task: the task's external link"
+    )
+    role_id: str | None
+    task_id: uuid.UUID
+    task_urn: str
+    task_number: int
+    task_title: str
+    task_status: Status
+    updated_at: datetime
+
+
+class DecisionQueue(BaseModel):
+    items: list[DecisionItem]
+
+
 DependencyType = Literal[
     "finish_to_start", "start_to_start", "finish_to_finish", "start_to_finish"
 ]
@@ -1882,6 +1914,73 @@ def create_app(
             extra={"role_id": role_id, "withdrawn": True},
         )
         return RemovalResult(outcome=outcome["value"])
+
+    @app.get(
+        "/v1/decision-queue",
+        response_model=DecisionQueue,
+        responses={401: {"model": Problem}, 403: {"model": Problem}},
+    )
+    def decision_queue(
+        caller: Caller,
+        status: Annotated[
+            Literal["pending", "decided", "all"],
+            Query(description="`decided` and `all` include the history"),
+        ] = "pending",
+        kind: DecisionKind | None = None,
+        task: Annotated[int | None, Query(ge=0)] = None,
+        include_archived: bool = False,
+        offset: Annotated[int, Query(ge=0)] = 0,
+        limit: Annotated[int, Query(ge=1, le=500)] = 200,
+    ) -> DecisionQueue:
+        """What waits for a person, in one list: role suggestions to review and blocked tasks.
+
+        Read only: it answers from the rows as they are, grants nothing and performs none of the
+        requested actions. A role review stays in the history (`decided`) with its outcome; a
+        blocked task has no history here, it leaves the queue when its status changes.
+        """
+        precheck(caller, request_for(caller, "tasks.task:read", "*"), not_found=False)
+        with bound(caller) as conn:
+            rows = conn.execute(
+                "SELECT q.* FROM ("
+                "SELECT 'role-review' AS kind, s.id AS row_id,"
+                " CASE WHEN s.review_status = 'suggested' THEN 'pending' ELSE 'decided' END AS status,"
+                " NULLIF(s.review_status, 'suggested') AS decision,"
+                " 'review-role-suggestion' AS requested_action, s.match_reason AS reason,"
+                " s.source_registry AS evidence_ref, s.role_id, t.id AS task_id, t.legacy_id AS task_number,"
+                " t.title AS task_title, t.status AS task_status, s.updated_at, t.archived_at"
+                " FROM tasks.task_role_suggestions s JOIN tasks.tasks t ON t.id = s.task_id"
+                " UNION ALL "
+                "SELECT 'blocked-task', t.id, 'pending', NULL, 'unblock-task', t.notes, t.external_url, NULL,"
+                " t.id, t.legacy_id, t.title, t.status, t.updated_at, t.archived_at"
+                " FROM tasks.tasks t WHERE t.status = 'blocked'"
+                ") q WHERE (%(status)s::text = 'all' OR q.status = %(status)s)"
+                " AND (%(kind)s::text IS NULL OR q.kind = %(kind)s)"
+                " AND (%(task)s::uuid IS NULL OR q.task_id = %(task)s)"
+                " AND (%(archived)s OR q.archived_at IS NULL)"
+                " ORDER BY q.task_number, q.kind, q.row_id OFFSET %(offset)s LIMIT %(limit)s",
+                {
+                    "status": status,
+                    "kind": kind,
+                    "task": by_number(conn, task),
+                    "archived": include_archived,
+                    "offset": offset,
+                    "limit": limit,
+                },
+            ).fetchall()
+        return DecisionQueue(
+            items=[
+                DecisionItem(
+                    id=f"{row['kind']}:{row['row_id']}",
+                    task_urn=urn(row["task_id"]),
+                    **{
+                        k: v
+                        for k, v in row.items()
+                        if k not in ("row_id", "archived_at")
+                    },
+                )
+                for row in rows
+            ]
+        )
 
     @app.get(
         "/v1/task-dependencies",
