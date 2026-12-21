@@ -64,6 +64,20 @@ class LinkArgs(TaskRef):
     target_ref: str = Field(pattern=URN)
 
 
+class DependArgs(TaskRef):
+    depends_on: int = Field(ge=0, description="Task number this task waits for")
+    dependency_type: Literal[
+        "finish_to_start", "start_to_start", "finish_to_finish", "start_to_finish"
+    ] = "finish_to_start"
+
+
+class DependenciesArgs(Strict):
+    task: int | None = Field(
+        default=None, ge=0, description="Task number; all when omitted"
+    )
+    limit: int = Field(default=200, ge=1, le=500)
+
+
 class SearchArgs(Strict):
     query: str = Field(min_length=1, max_length=200)
     limit: int = Field(default=20, ge=1, le=200)
@@ -270,6 +284,33 @@ def build_server(
                 "target_ref": target_ref,
             },
         )
+
+    @tool(
+        "tasks.depend",
+        DependArgs,
+        "Make a task wait for another task (by its number) to finish first. Agents "
+        "leave a task until every task it depends on is done.",
+    )
+    def tasks_depend(
+        task_id: str, depends_on: int, dependency_type: str = "finish_to_start"
+    ) -> dict:
+        return call(
+            tasks,
+            "PUT",
+            f"/v1/tasks/{task_id}/dependencies",
+            json={"depends_on": depends_on, "dependency_type": dependency_type},
+        )
+
+    @tool(
+        "tasks.dependencies",
+        DependenciesArgs,
+        "List task dependencies (task number and the task number it waits for).",
+    )
+    def tasks_dependencies(task: int | None = None, limit: int = 200) -> dict:
+        params: dict[str, Any] = {"limit": limit}
+        if task is not None:
+            params["task"] = task
+        return call(tasks, "GET", "/v1/task-dependencies", params=params)
 
     # SPEC-002 catalog: read only (no write or admin tool), served by the tasks API.
     @tool(
