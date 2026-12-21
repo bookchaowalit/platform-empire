@@ -340,7 +340,8 @@ class DecisionItem(BaseModel):
     """One thing a person has to decide, read from the task and role-suggestion rows as they are."""
 
     id: str = Field(
-        description="`<kind>:<row id>`: the same value for as long as the role suggestion or task row exists"
+        description="`<kind>:<row id>`: the same value for as long as the role suggestion or task row exists."
+        " A recorded role decision is `role-review:<suggestion id>@<event id>` and never changes"
     )
     kind: DecisionKind
     status: Literal["pending", "decided"]
@@ -418,6 +419,23 @@ class Link(BaseModel):
 class Problem(BaseModel):
     error: str
     reason: str | None = None
+
+
+def record_decision(
+    extra: dict[str, Any],
+    suggestion_id: uuid.UUID,
+    review_status: str,
+    source_registry: str,
+    match_reason: str,
+) -> None:
+    """Put a role review decision in the event payload: the decision queue reads its history from there."""
+    if review_status != "suggested":
+        extra["decision"] = {
+            "suggestion_id": str(suggestion_id),
+            "review_status": review_status,
+            "source_registry": source_registry,
+            "match_reason": match_reason,
+        }
 
 
 def urn(task_id: uuid.UUID) -> str:
@@ -1777,13 +1795,15 @@ def create_app(
     ) -> RoleSuggestionResult:
         """Upsert by (task, role, registry); a review decision already made is kept unless one is given."""
         outcome: dict[str, Literal["created", "updated", "unchanged"]] = {}
+        extra: dict[str, Any] = {"role_id": body.role_id}
 
         def apply(conn, before, execution):
-            current = conn.execute(
-                "SELECT confidence, match_reason, review_status FROM tasks.task_role_suggestions"
+            found = conn.execute(
+                "SELECT id, confidence, match_reason, review_status FROM tasks.task_role_suggestions"
                 " WHERE task_id = %s AND role_id = %s AND source_registry = %s FOR UPDATE",
                 (task_id, body.role_id, body.source_registry),
             ).fetchone()
+            current = {k: v for k, v in found.items() if k != "id"} if found else None
             wanted = {
                 "confidence": body.confidence,
                 "match_reason": body.match_reason,
@@ -1792,9 +1812,9 @@ def create_app(
                 or "suggested",
             }
             if current is None:
-                conn.execute(
+                found = conn.execute(
                     "INSERT INTO tasks.task_role_suggestions (workspace_id, task_id, role_id, confidence, match_reason,"
-                    " review_status, source_registry) VALUES (%s, %s, %s, %s, %s, %s, %s)",
+                    " review_status, source_registry) VALUES (%s, %s, %s, %s, %s, %s, %s) RETURNING id",
                     (
                         caller.workspace,
                         task_id,
@@ -1804,9 +1824,9 @@ def create_app(
                         wanted["review_status"],
                         body.source_registry,
                     ),
-                )
+                ).fetchone()
                 outcome["value"] = "created"
-            elif dict(current) != wanted:
+            elif current != wanted:
                 conn.execute(
                     "UPDATE tasks.task_role_suggestions SET confidence = %s, match_reason = %s, review_status = %s,"
                     " updated_at = now() WHERE task_id = %s AND role_id = %s AND source_registry = %s",
@@ -1822,6 +1842,15 @@ def create_app(
                 outcome["value"] = "updated"
             else:
                 outcome["value"] = "unchanged"
+            # A review status set here (on a new row, or changed) is a decision like one from PATCH.
+            if wanted["review_status"] != (current or {}).get("review_status"):
+                record_decision(
+                    extra,
+                    found["id"],
+                    wanted["review_status"],
+                    body.source_registry,
+                    body.match_reason,
+                )
             return before
 
         change(
@@ -1830,7 +1859,7 @@ def create_app(
             "tasks.suggestion:write",
             "role-suggested",
             apply,
-            extra={"role_id": body.role_id},
+            extra=extra,
         )
         return RoleSuggestionResult(outcome=outcome["value"])
 
@@ -1848,12 +1877,17 @@ def create_app(
     ) -> RoleSuggestionResult:
         """Change the review status; with expected_status it only moves from that status (compare-and-set)."""
         outcome: dict[str, Literal["created", "updated", "unchanged"]] = {}
+        extra: dict[str, Any] = {
+            "role_id": body.role_id,
+            "review_status": body.review_status,
+        }
 
         def apply(conn, before, execution):
             row = conn.execute(
                 "UPDATE tasks.task_role_suggestions SET review_status = %s, updated_at = now()"
                 " WHERE task_id = %s AND role_id = %s AND source_registry = %s"
-                " AND (%s::text IS NULL OR review_status = %s) AND review_status <> %s RETURNING id",
+                " AND (%s::text IS NULL OR review_status = %s) AND review_status <> %s"
+                " RETURNING id, match_reason",
                 (
                     body.review_status,
                     task_id,
@@ -1864,6 +1898,14 @@ def create_app(
                     body.review_status,
                 ),
             ).fetchone()
+            if row:
+                record_decision(
+                    extra,
+                    row["id"],
+                    body.review_status,
+                    body.source_registry,
+                    row["match_reason"],
+                )
             outcome["value"] = "updated" if row else "unchanged"
             return before
 
@@ -1873,7 +1915,7 @@ def create_app(
             "tasks.suggestion:write",
             "role-suggested",
             apply,
-            extra={"role_id": body.role_id, "review_status": body.review_status},
+            extra=extra,
         )
         return RoleSuggestionResult(outcome=outcome["value"])
 
@@ -1929,28 +1971,41 @@ def create_app(
         kind: DecisionKind | None = None,
         task: Annotated[int | None, Query(ge=0)] = None,
         include_archived: bool = False,
-        offset: Annotated[int, Query(ge=0)] = 0,
+        offset: Annotated[int, Query(ge=0, le=2**63 - 1)] = 0,
         limit: Annotated[int, Query(ge=1, le=500)] = 200,
     ) -> DecisionQueue:
         """What waits for a person, in one list: role suggestions to review and blocked tasks.
 
         Read only: it answers from the rows as they are, grants nothing and performs none of the
-        requested actions. A role review stays in the history (`decided`) with its outcome; a
-        blocked task has no history here, it leaves the queue when its status changes.
+        requested actions. Every role review decision stays in the history (`decided`), one item
+        per decision, read from the event written with it: reopening or withdrawing the suggestion
+        does not remove it. A decision made before those events were written shows for as long as
+        it is the suggestion's current status. A blocked task has no history here, it leaves the
+        queue when its status changes.
         """
         precheck(caller, request_for(caller, "tasks.task:read", "*"), not_found=False)
         with bound(caller) as conn:
             rows = conn.execute(
                 "SELECT q.* FROM ("
-                "SELECT 'role-review' AS kind, s.id AS row_id,"
+                "SELECT 'role-review' AS kind, s.id::text AS row_id,"
                 " CASE WHEN s.review_status = 'suggested' THEN 'pending' ELSE 'decided' END AS status,"
                 " NULLIF(s.review_status, 'suggested') AS decision,"
                 " 'review-role-suggestion' AS requested_action, s.match_reason AS reason,"
                 " s.source_registry AS evidence_ref, s.role_id, t.id AS task_id, t.legacy_id AS task_number,"
                 " t.title AS task_title, t.status AS task_status, s.updated_at, t.archived_at"
                 " FROM tasks.task_role_suggestions s JOIN tasks.tasks t ON t.id = s.task_id"
+                " WHERE s.review_status = 'suggested' OR NOT EXISTS (SELECT 1 FROM tasks.outbox o"
+                " WHERE o.type = 'tasks.task.role-suggested'"
+                " AND o.payload->'decision'->>'suggestion_id' = s.id::text)"
                 " UNION ALL "
-                "SELECT 'blocked-task', t.id, 'pending', NULL, 'unblock-task', t.notes, t.external_url, NULL,"
+                "SELECT 'role-review', (o.payload->'decision'->>'suggestion_id') || '@' || o.id::text, 'decided',"
+                " o.payload->'decision'->>'review_status', 'review-role-suggestion',"
+                " o.payload->'decision'->>'match_reason', o.payload->'decision'->>'source_registry',"
+                " o.payload->>'role_id', t.id, t.legacy_id, t.title, t.status, o.occurred_at, t.archived_at"
+                " FROM tasks.outbox o JOIN tasks.tasks t ON o.subject = 'empire:tasks:task:' || t.id::text"
+                " WHERE o.type = 'tasks.task.role-suggested' AND o.payload->'decision' IS NOT NULL"
+                " UNION ALL "
+                "SELECT 'blocked-task', t.id::text, 'pending', NULL, 'unblock-task', t.notes, t.external_url, NULL,"
                 " t.id, t.legacy_id, t.title, t.status, t.updated_at, t.archived_at"
                 " FROM tasks.tasks t WHERE t.status = 'blocked'"
                 ") q WHERE (%(status)s::text = 'all' OR q.status = %(status)s)"

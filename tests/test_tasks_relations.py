@@ -646,13 +646,62 @@ def test_decision_queue_lists_what_waits_for_a_person(setup, cluster):
         (second["id"], "resynced")
     ]
     history = queue(task=routed["number"], status="decided")
-    assert [(i["id"], i["status"], i["decision"]) for i in history] == [
-        (first["id"], "decided", "dismissed")
-    ]
+    assert [
+        (i["status"], i["decision"], i["role_id"], i["reason"], i["evidence_ref"])
+        for i in history
+    ] == [("decided", "dismissed", "role.a", "title names role.a", registry)]
+    dismissed = history[0]["id"]
+    assert dismissed.startswith(first["id"] + "@")
     assert [i["id"] for i in queue(task=routed["number"], status="all")] == [
+        dismissed,
+        second["id"],
+    ]
+
+    # The history outlives the row's status: a reopened review is pending again under its own
+    # identifier and its earlier decision stays; a second decision and a withdrawal keep both.
+    def review(status):
+        done = client.patch(
+            f"/v1/tasks/{routed['id']}/role-suggestions",
+            headers=router,
+            json={
+                "role_id": "role.a",
+                "source_registry": registry,
+                "review_status": status,
+            },
+        )
+        assert done.status_code == 200, done.text
+
+    review("suggested")
+    assert [i["id"] for i in queue(task=routed["number"])] == [
         first["id"],
         second["id"],
     ]
+    assert [i["id"] for i in queue(task=routed["number"], status="decided")] == [
+        dismissed
+    ]
+    review("accepted")
+    review("accepted")  # nothing changes, so nothing is added to the history
+    withdrawn = client.delete(
+        f"/v1/tasks/{routed['id']}/role-suggestions",
+        params={"role_id": "role.a", "source_registry": registry},
+        headers=router,
+    )
+    assert withdrawn.json() == {"outcome": "removed"}
+    history = queue(task=routed["number"], status="decided")
+    assert sorted((i["decision"], i["id"] == dismissed) for i in history) == [
+        ("accepted", False),
+        ("dismissed", True),
+    ]
+    assert all(i["id"].startswith(first["id"] + "@") for i in history)
+    assert [i["id"] for i in queue(task=routed["number"])] == [second["id"]]
+    for huge in (2**63, 10**30):
+        assert (
+            client.get(
+                "/v1/decision-queue", params={"offset": huge}, headers=owner
+            ).status_code
+            == 422
+        )
+    assert queue(offset=2**63 - 1) == []
 
     # Archived tasks are left out unless asked for; a task that is no longer blocked leaves the queue.
     archived = client.post(
@@ -660,7 +709,7 @@ def test_decision_queue_lists_what_waits_for_a_person(setup, cluster):
     )
     assert archived.status_code == 200, archived.text
     assert queue(task=routed["number"], status="all") == []
-    assert len(queue(task=routed["number"], status="all", include_archived=True)) == 2
+    assert len(queue(task=routed["number"], status="all", include_archived=True)) == 3
     moved = client.patch(
         f"/v1/tasks/{blocked['id']}", json={"status": "in_progress"}, headers=owner
     )

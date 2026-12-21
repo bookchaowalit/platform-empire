@@ -66,8 +66,10 @@ status `blocked` (`blocked-task`). Each item has a stable `id` (`<kind>:<row id>
 task, `requested_action`, `status` (`pending` or `decided`), `reason` and `evidence_ref`.
 Filters: `status` (`pending` by default; `decided` or `all` for the history of role reviews),
 `kind`, `task` (number), `include_archived`, `offset`, `limit`. It is read only: it grants
-nothing and performs none of the requested actions. A blocked task keeps no history here; it
-leaves the queue when its status changes.
+nothing and performs none of the requested actions. Every role review decision stays in the
+history as its own item (`role-review:<suggestion id>@<event id>`), also after the suggestion is
+reopened or withdrawn. A blocked task keeps no history here; it leaves the queue when its status
+changes.
 
 ## Recurring tasks
 
