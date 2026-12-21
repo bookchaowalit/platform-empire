@@ -56,6 +56,8 @@ def test_tools_take_no_identity_arguments(apps, gworld, gtoken):
         "tasks.update",
         "tasks.complete",
         "tasks.link",
+        "tasks.depend",
+        "tasks.dependencies",
         "catalog.concepts",
         "catalog.metrics",
         "catalog.review",
@@ -145,6 +147,29 @@ def test_agent_writes_through_mcp_are_attributed_to_its_delegation(
         (task["id"],),
     )[0]
     assert row == (gworld.owner, gworld.coach, gworld.owner, gworld.coach_rw, "mcp")
+
+
+def test_dependency_tools_make_a_task_wait(apps, gworld, gtoken):
+    """tasks.depend records a finish-to-start dependency the agent queue reads back."""
+    server = server_for(apps, gtoken(gworld.owner, gworld.ws))
+    first = call(server, "tasks.create", {"title": "Run history first"})
+    second = call(server, "tasks.create", {"title": "Dashboard after it"})
+    made = call(
+        server,
+        "tasks.depend",
+        {"task_id": second["id"], "depends_on": first["number"]},
+    )
+    assert made["outcome"] == "created"
+    again = call(
+        server,
+        "tasks.depend",
+        {"task_id": second["id"], "depends_on": first["number"]},
+    )
+    assert again["outcome"] == "unchanged"
+    listed = call(server, "tasks.dependencies", {"task": second["number"]})["items"]
+    assert [(d["task_number"], d["depends_on_number"]) for d in listed] == [
+        (second["number"], first["number"])
+    ]
 
 
 def test_end_to_end_task_from_mcp_to_graph(cluster, apps, gworld, gtoken):

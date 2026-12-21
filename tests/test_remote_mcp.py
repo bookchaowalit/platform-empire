@@ -295,6 +295,8 @@ def test_mapped_subject_lists_and_creates_with_attribution(
         "tasks.update",
         "tasks.complete",
         "tasks.link",
+        "tasks.depend",
+        "tasks.dependencies",
         "catalog.concepts",
         "catalog.metrics",
         "catalog.review",

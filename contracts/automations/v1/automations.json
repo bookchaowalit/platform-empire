@@ -1261,6 +1261,7 @@
         "subscriptions.subscription-review:write",
         "subscriptions.subscription:read",
         "subscriptions.subscription:write",
+        "tasks.link:write",
         "tasks.status:write",
         "tasks.task:read",
         "tasks.task:write",
