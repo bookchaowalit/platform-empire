@@ -888,6 +888,41 @@ def test_decision_history_keeps_earlier_reviews_and_outlives_the_task(setup, clu
     )
     assert pending.json()["items"] == []
 
+    # A task deleted while archived stays out of the history unless archived ones are asked for.
+    shelved = client.post(
+        "/v1/tasks", json={"title": "Queue: archived, then deleted"}, headers=owner
+    ).json()
+    made = client.put(
+        f"/v1/tasks/{shelved['id']}/role-suggestions",
+        headers=router,
+        json={
+            "role_id": "role.p",
+            "source_registry": registry,
+            "confidence": "high",
+            "match_reason": "names role.p",
+            "review_status": "accepted",
+        },
+    )
+    assert made.json() == {"outcome": "created"}
+    archived = client.post(
+        f"/v1/tasks/{shelved['id']}/archive", json={"reason": "done"}, headers=owner
+    )
+    assert archived.status_code == 200, archived.text
+    assert client.delete(f"/v1/tasks/{shelved['id']}", headers=owner).status_code == 204
+    for include_archived, count in ((False, 0), (True, 1)):
+        seen = client.get(
+            "/v1/decision-queue",
+            params={
+                "task": shelved["number"],
+                "status": "all",
+                "include_archived": include_archived,
+            },
+            headers=owner,
+        )
+        assert len(seen.json()["items"]) == count
+    too_big = client.get("/v1/decision-queue", params={"task": 2**63}, headers=owner)
+    assert too_big.status_code == 422
+
     with cluster.connect("postgres") as conn:
         events = [
             json.loads(row[0])

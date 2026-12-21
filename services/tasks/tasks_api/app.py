@@ -1274,6 +1274,7 @@ def create_app(
             keep_decisions(conn, caller, execution, before)
             if before["legacy_id"] is not None:
                 extra["task_number"] = before["legacy_id"]
+            extra["archived"] = before["archived_at"] is not None
             conn.execute("DELETE FROM tasks.tasks WHERE id = %s", (task_id,))
 
         change(
@@ -2029,7 +2030,7 @@ def create_app(
             Query(description="`decided` and `all` include the history"),
         ] = "pending",
         kind: DecisionKind | None = None,
-        task: Annotated[int | None, Query(ge=0)] = None,
+        task: Annotated[int | None, Query(ge=0, le=2**63 - 1)] = None,
         include_archived: bool = False,
         offset: Annotated[int, Query(ge=0, le=2**63 - 1)] = 0,
         limit: Annotated[int, Query(ge=1, le=500)] = 200,
@@ -2065,7 +2066,8 @@ def create_app(
                 " o.payload->>'role_id', coalesce(t.id, substr(o.subject, 19)::uuid),"
                 " coalesce(t.legacy_id, (d.payload->>'task_number')::bigint),"
                 " coalesce(t.title, o.payload->>'title'), coalesce(t.status, o.payload->>'status'),"
-                " coalesce((o.payload->'decision'->>'decided_at')::timestamptz, o.occurred_at), t.archived_at"
+                " coalesce((o.payload->'decision'->>'decided_at')::timestamptz, o.occurred_at),"
+                " coalesce(t.archived_at, CASE WHEN (d.payload->>'archived')::boolean THEN d.occurred_at END)"
                 " FROM tasks.outbox o LEFT JOIN tasks.tasks t ON o.subject = 'empire:tasks:task:' || t.id::text"
                 " LEFT JOIN tasks.outbox d ON t.id IS NULL AND d.subject = o.subject"
                 " AND d.type = 'tasks.task.deleted' AND d.payload->>'task_number' IS NOT NULL"
