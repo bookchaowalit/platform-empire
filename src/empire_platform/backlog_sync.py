@@ -58,7 +58,6 @@ from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import date
 from typing import Any
-from urllib.parse import urlsplit
 
 import httpx
 
@@ -265,6 +264,12 @@ def sentry_items(sentry: httpx.Client, org: str) -> Iterator[Item]:
         yield sentry_item(issue, event)
 
 
+def page_address(url: str) -> str:
+    """An address to compare: decoded, in lower case, without its query (never parsed: any text
+    can stand here)."""
+    return urllib.parse.unquote(re.split(r"[?#]", url)[0]).lower()
+
+
 def names_someone(full: str) -> bool:
     """A frame's full path is an address or lies in a home folder: then its shorter file name can
     still hold a person's name. A colon or @ in a folder is a scheme, port, IPv6 host or login."""
@@ -300,7 +305,7 @@ def _places(event: Mapping[str, Any]) -> list[str]:
         [],
     )
     pages = {
-        urlsplit(str((entry.get("data") or {}).get("url") or "")).path
+        page_address(str((entry.get("data") or {}).get("url") or ""))
         for entry in event.get("entries") or []
         if entry.get("type") == "request"
     }
@@ -312,7 +317,9 @@ def _places(event: Mapping[str, Any]) -> list[str]:
             file, line = str(frame.get("filename") or ""), frame.get("lineNo")
             if not PLACE_FILE.fullmatch(file) or type(line) is not int:
                 continue
-            if any(page.endswith("/" + file.lstrip("/")) for page in pages):
+            if any(
+                page.endswith(page_address("/" + file.lstrip("/"))) for page in pages
+            ):
                 continue  # the address of the page itself, also without a full path
             if names_someone(str(frame.get("absPath") or "").strip()):
                 continue

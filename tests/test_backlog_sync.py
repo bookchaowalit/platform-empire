@@ -223,15 +223,18 @@ def test_sentry_places_name_plain_code(file, line, function, full, place):
     assert found == ([place] if place else [])
 
 
-def test_the_address_of_the_page_is_never_a_place():
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://a.example/app/accounts/alice/x.js",
+        "https://a.example/app/accounts/%61lice/X.js?q=1#top",
+        "https://[invalid/app/accounts/alice/x.js",
+    ],
+)
+def test_the_address_of_the_page_is_never_a_place(url):
     for file in ("/app/accounts/alice/x.js", "accounts/alice/x.js"):
         page = event(frame("src/ok.js", 1, "f"), frame(file, 2, "f"))
-        page["entries"].append(
-            {
-                "type": "request",
-                "data": {"url": "https://a.example/app/accounts/alice/x.js"},
-            }
-        )
+        page["entries"].append({"type": "request", "data": {"url": url}})
         assert sync.sentry_places(page) == ["src/ok.js:1 in f"]
 
 
