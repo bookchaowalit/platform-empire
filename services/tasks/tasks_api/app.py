@@ -341,7 +341,8 @@ class DecisionItem(BaseModel):
 
     id: str = Field(
         description="`<kind>:<row id>`: the same value for as long as the role suggestion or task row exists."
-        " A recorded role decision is `role-review:<suggestion id>@<event id>` and never changes"
+        " A role decision is `role-review:<suggestion id>@<event id>`, or `role-review:<suggestion id>@0`"
+        " when it was made before decision events were written; neither ever changes"
     )
     kind: DecisionKind
     status: Literal["pending", "decided"]
@@ -1267,7 +1268,8 @@ def create_app(
         task_id: uuid.UUID,
         x_empire_approval: Annotated[uuid.UUID | None, Header()] = None,
     ) -> Response:
-        # The number stays in the event: the decision queue shows a deleted task's history with it.
+        # The number, title and status stay in the event: the decision queue shows a deleted
+        # task's history with them, the task as it last was.
         extra: dict[str, Any] = {}
 
         def apply(conn, before, execution):
@@ -1275,6 +1277,8 @@ def create_app(
             if before["legacy_id"] is not None:
                 extra["task_number"] = before["legacy_id"]
             extra["archived"] = before["archived_at"] is not None
+            extra["title"] = before["title"]
+            extra["status"] = before["status"]
             conn.execute("DELETE FROM tasks.tasks WHERE id = %s", (task_id,))
 
         change(
@@ -2040,16 +2044,18 @@ def create_app(
         Read only: it answers from the rows as they are, grants nothing and performs none of the
         requested actions. Every role review decision stays in the history (`decided`), one item
         per decision, read from the event written with it: reopening or withdrawing the suggestion
-        does not remove it, and neither does deleting the task (the item then shows the task as
-        it was at the decision). A decision made before those events were written gets its event
-        when its suggestion next changes or goes. A blocked task has no history here, it leaves the
-        queue when its status changes.
+        does not remove it, and neither does deleting the task. An item shows its task as it is
+        now, or as it last was when the task is deleted. A decision made before those events were
+        written gets its event when its suggestion next changes or goes, and keeps its identifier
+        (`role-review:<suggestion id>@0`). A blocked task has no history here, it leaves the queue
+        when its status changes.
         """
         precheck(caller, request_for(caller, "tasks.task:read", "*"), not_found=False)
         with bound(caller) as conn:
             rows = conn.execute(
                 "SELECT q.* FROM ("
-                "SELECT 'role-review' AS kind, s.id::text AS row_id,"
+                "SELECT 'role-review' AS kind,"
+                " s.id::text || CASE WHEN s.review_status = 'suggested' THEN '' ELSE '@0' END AS row_id,"
                 " CASE WHEN s.review_status = 'suggested' THEN 'pending' ELSE 'decided' END AS status,"
                 " NULLIF(s.review_status, 'suggested') AS decision,"
                 " 'review-role-suggestion' AS requested_action, s.match_reason AS reason,"
@@ -2060,12 +2066,13 @@ def create_app(
                 " WHERE o.type = 'tasks.task.role-suggested'"
                 " AND o.payload->'decision'->>'suggestion_id' = s.id::text)"
                 " UNION ALL "
-                "SELECT 'role-review', (o.payload->'decision'->>'suggestion_id') || '@' || o.id::text, 'decided',"
+                "SELECT 'role-review', (o.payload->'decision'->>'suggestion_id') || '@'"
+                " || CASE WHEN o.payload->'decision'->>'decided_at' IS NULL THEN o.id::text ELSE '0' END, 'decided',"
                 " o.payload->'decision'->>'review_status', 'review-role-suggestion',"
                 " o.payload->'decision'->>'match_reason', o.payload->'decision'->>'source_registry',"
                 " o.payload->>'role_id', coalesce(t.id, substr(o.subject, 19)::uuid),"
                 " coalesce(t.legacy_id, (d.payload->>'task_number')::bigint),"
-                " coalesce(t.title, o.payload->>'title'), coalesce(t.status, o.payload->>'status'),"
+                " coalesce(t.title, d.payload->>'title'), coalesce(t.status, d.payload->>'status'),"
                 " coalesce((o.payload->'decision'->>'decided_at')::timestamptz, o.occurred_at),"
                 " coalesce(t.archived_at, CASE WHEN (d.payload->>'archived')::boolean THEN d.occurred_at END)"
                 " FROM tasks.outbox o LEFT JOIN tasks.tasks t ON o.subject = 'empire:tasks:task:' || t.id::text"

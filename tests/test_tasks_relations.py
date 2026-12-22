@@ -825,6 +825,8 @@ def test_decision_history_keeps_earlier_reviews_and_outlives_the_task(setup, clu
         conn.commit()
     assert decisions() == earlier
     decided_at = {i["role_id"]: i["updated_at"] for i in history()}
+    first_ids = {i["role_id"]: i["id"] for i in history()}
+    assert all(i.endswith("@0") for i in first_ids.values())
 
     # Reopened, decided again, withdrawn: the earlier decision stays each time.
     def review(role, status):
@@ -852,8 +854,10 @@ def test_decision_history_keeps_earlier_reviews_and_outlives_the_task(setup, clu
     )
     assert resynced.json() == {"outcome": "updated"}
     assert [
-        (i["reason"], i["updated_at"]) for i in history() if i["role_id"] == "role.s"
-    ] == [("names role.s", decided_at["role.s"])]
+        (i["id"], i["reason"], i["updated_at"])
+        for i in history()
+        if i["role_id"] == "role.s"
+    ] == [(first_ids["role.s"], "names role.s", decided_at["role.s"])]
 
     review("role.p", "suggested")
     assert decisions() == earlier
@@ -871,18 +875,37 @@ def test_decision_history_keeps_earlier_reviews_and_outlives_the_task(setup, clu
     everything = sorted([*earlier, ("role.p", "accepted"), ("role.q", "dismissed")])
     assert decisions() == everything
 
-    # Deleting the task keeps every decision, also the one (role.s) nothing touched before.
+    # The late event never changes the identifier the decision had before it.
+    assert {
+        i["role_id"]: i["id"] for i in history() if i["id"].endswith("@0")
+    } == first_ids
+
+    # Deleting the task keeps every decision under its identifier, and shows the task as it
+    # last was: renamed and completed after the reviews, not as it was when an event was written.
+    renamed = client.patch(
+        f"/v1/tasks/{task['id']}",
+        json={"title": "Queue: renamed after the reviews", "status": "done"},
+        headers=owner,
+    )
+    assert renamed.status_code == 200, renamed.text
+    task = renamed.json()
     before = history()
     deleted = client.delete(f"/v1/tasks/{task['id']}", headers=owner)
     assert deleted.status_code == 204, deleted.text
     after = history()
     assert decisions() == everything
-    assert sorted(i["id"] for i in after if i["role_id"] != "role.s") == sorted(
-        i["id"] for i in before if i["role_id"] != "role.s"
-    )
+    assert sorted(i["id"] for i in after) == sorted(i["id"] for i in before)
+    assert len({i["id"] for i in after}) == len(after)
     assert {
-        (i["task_id"], i["task_number"], i["task_title"], i["task_urn"]) for i in after
-    } == {(task["id"], task["number"], task["title"], task["urn"])}
+        (
+            i["task_id"],
+            i["task_number"],
+            i["task_title"],
+            i["task_status"],
+            i["task_urn"],
+        )
+        for i in after
+    } == {(task["id"], task["number"], task["title"], "done", task["urn"])}
     pending = client.get(
         "/v1/decision-queue", params={"task": task["number"]}, headers=owner
     )

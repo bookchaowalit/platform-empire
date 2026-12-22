@@ -83,7 +83,7 @@
         },
         "task_number": {
           "type": "integer",
-          "description": "deleted: the task's number, so its recorded role decisions can still be shown."
+          "description": "deleted: the task's number; with the title and status the task last had, so its recorded role decisions can still be shown."
         },
         "title": {
           "type": "string"

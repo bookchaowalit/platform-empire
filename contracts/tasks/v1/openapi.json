@@ -501,7 +501,7 @@
             "title": "Evidence Ref"
           },
           "id": {
-            "description": "`<kind>:<row id>`: the same value for as long as the role suggestion or task row exists. A recorded role decision is `role-review:<suggestion id>@<event id>` and never changes",
+            "description": "`<kind>:<row id>`: the same value for as long as the role suggestion or task row exists. A role decision is `role-review:<suggestion id>@<event id>`, or `role-review:<suggestion id>@0` when it was made before decision events were written; neither ever changes",
             "title": "Id",
             "type": "string"
           },
@@ -4564,7 +4564,7 @@
     },
     "/v1/decision-queue": {
       "get": {
-        "description": "What waits for a person, in one list: role suggestions to review and blocked tasks.\n\nRead only: it answers from the rows as they are, grants nothing and performs none of the\nrequested actions. Every role review decision stays in the history (`decided`), one item\nper decision, read from the event written with it: reopening or withdrawing the suggestion\ndoes not remove it, and neither does deleting the task (the item then shows the task as\nit was at the decision). A decision made before those events were written gets its event\nwhen its suggestion next changes or goes. A blocked task has no history here, it leaves the\nqueue when its status changes.",
+        "description": "What waits for a person, in one list: role suggestions to review and blocked tasks.\n\nRead only: it answers from the rows as they are, grants nothing and performs none of the\nrequested actions. Every role review decision stays in the history (`decided`), one item\nper decision, read from the event written with it: reopening or withdrawing the suggestion\ndoes not remove it, and neither does deleting the task. An item shows its task as it is\nnow, or as it last was when the task is deleted. A decision made before those events were\nwritten gets its event when its suggestion next changes or goes, and keeps its identifier\n(`role-review:<suggestion id>@0`). A blocked task has no history here, it leaves the queue\nwhen its status changes.",
         "operationId": "decision_queue_v1_decision_queue_get",
         "parameters": [
           {

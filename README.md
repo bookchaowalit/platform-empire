@@ -68,9 +68,10 @@ Filters: `status` (`pending` by default; `decided` or `all` for the history of r
 `kind`, `task` (number), `include_archived`, `offset`, `limit`. It is read only: it grants
 nothing and performs none of the requested actions. Every role review decision stays in the
 history as its own item (`role-review:<suggestion id>@<event id>`), also after the suggestion is
-reopened or withdrawn, and after its task is deleted (the item then shows the task as it was at
-the decision). A review decided before these events were written gets its event when its
-suggestion next changes or goes. A blocked task keeps no history here; it leaves the queue when its status
+reopened or withdrawn, and after its task is deleted. An item shows its task as it is now, or as
+it last was when the task is deleted. A review decided before these events were written is
+`role-review:<suggestion id>@0`; it gets its event when its suggestion next changes or goes and
+keeps that identifier. A blocked task keeps no history here; it leaves the queue when its status
 changes.
 
 ## Recurring tasks
