@@ -237,7 +237,7 @@ PLACE_FUNCTION = re.compile(r"[A-Za-z_$<][\w$<>]{0,99}")  # no dots: a host has 
 # Full paths whose shorter file name can still name a person: a page's address, any other URL
 # than a bundler's own (app:, webpack:), and a home folder.
 PLACE_ELSEWHERE = re.compile(
-    r"(?!(?:app|webpack[\w-]*):)[a-z][a-z0-9+.-]*:|//|(?:.*[/\\])?(?:home|users)[/\\]",
+    r"(?!(?:app|webpack[\w-]*):)[a-z][a-z0-9+.-]*:|//|(?:.*[/\\])?(?:home|users?|u|profiles?)[/\\]",
     re.IGNORECASE,
 )
 PLACE_FRAMES = 6

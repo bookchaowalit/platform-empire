@@ -181,6 +181,7 @@ def test_sentry_places_leave_out_whatever_is_not_plainly_code():
         frame("alice/p/a.js", 20, "f", absPath="file:///Users/alice/p/a.js"),
         frame("alice/p/b.py", 21, "f", absPath="/home/alice/p/b.py"),
         frame("alice/p/c.py", 22, "f", absPath="C:\\Users\\alice\\p\\c.py"),
+        frame("alice/page.js", 24, "f", absPath="/profiles/alice/page.js"),
         frame("src/pack.ts", 23, "f", absPath="webpack-internal:///src/pack.ts"),
         frame("app/host.py", 17, "alice.dev"),
         frame("app/method.py", 18, "Store.get", absPath="/srv/app/method.py"),
