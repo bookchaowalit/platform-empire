@@ -177,7 +177,8 @@ def test_sentry_places_leave_out_whatever_is_not_plainly_code():
         frame("static/[127.0.0.1]/alice/app.js", 15, "f"),
         frame("app/true.py", True, "f"),
         frame("/app/accounts/alice/x.js", 16, "f", absPath="https://a.example/x.js"),
-        frame("app/host.py", 17, "www.alice.example.com"),
+        frame("accounts/alice/x.js", 19, "f", absPath="HTTPS://a.example/x.js"),
+        frame("app/host.py", 17, "alice.dev"),
         frame("app/method.py", 18, "Store.get", absPath="/srv/app/method.py"),
         frame("src/app/docs/[...slug]/page.tsx", 13, "Page"),
         frame("/app/dist/server.mjs", 8, "handle"),
@@ -186,7 +187,7 @@ def test_sentry_places_leave_out_whatever_is_not_plainly_code():
     )
     assert sync.sentry_places(odd) == [
         "app/host.py:17",
-        "app/method.py:18 in Store.get",
+        "app/method.py:18",
         "src/app/docs/[...slug]/page.tsx:13 in Page",
         "/app/dist/server.mjs:8 in handle",
         "app/ok.py:3",

@@ -233,8 +233,7 @@ PLACE_FILE = re.compile(
     r"(?!(?:.*/)?(?i:localhost|home|users?|u|profiles?)/)["
     r"\w./()\[\]-]{1,200}\.(?:py|[cm]?[jt]sx?|vue|svelte|go|rs|rb|php|java|kt|dart|cs)"
 )
-# Class.method or Object.<anonymous>, but no name of more parts: that could be a host.
-PLACE_FUNCTION = re.compile(r"[A-Za-z_$<][\w$<>]{0,79}(?:\.[\w$<>]{1,79})?")
+PLACE_FUNCTION = re.compile(r"[A-Za-z_$<][\w$<>]{0,99}")  # no dots: a host has them
 PLACE_FRAMES = 6
 EVENT_FAILURES = 3  # after this many in a row no more events are read in this run
 EVENT_SECONDS = (
@@ -284,7 +283,7 @@ def _places(event: Mapping[str, Any]) -> list[str]:
             file, line = str(frame.get("filename") or ""), frame.get("lineNo")
             if not PLACE_FILE.fullmatch(file) or type(line) is not int:
                 continue
-            if re.match(r"\s*(?:https?:)?//", str(frame.get("absPath") or "")):
+            if re.match(r"\s*(?:(?i:https?):)?//", str(frame.get("absPath") or "")):
                 continue  # the file name is the path of a page's address
             function = str(frame.get("function") or "")
             where = f" in {function}" if PLACE_FUNCTION.fullmatch(function) else ""
