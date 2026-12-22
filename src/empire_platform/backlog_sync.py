@@ -273,8 +273,8 @@ def page_address(url: str) -> str:
 def names_someone(full: str) -> bool:
     """A frame's full path is an address or lies in a home folder: then its shorter file name can
     still hold a person's name. A colon or @ in a folder is a scheme, port, IPv6 host or login."""
-    path = PATH_START.sub("", full)
-    if path.startswith(("//", "\\\\")):
+    path = PATH_START.sub("", urllib.parse.unquote(full))
+    if path.startswith(("//", "\\\\")) or "%" in path:  # (still encoded: encoded twice)
         return True
     return any(
         ":" in folder or "@" in folder or PRIVATE_FOLDER.fullmatch(folder.strip("[]"))
