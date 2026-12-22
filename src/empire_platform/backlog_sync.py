@@ -58,6 +58,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import date
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -277,7 +278,8 @@ def names_someone(full: str) -> bool:
 
 
 def sentry_places(event: Mapping[str, Any]) -> list[str]:
-    """Where the code failed, as ``file:line in function``, the failing call last.
+    """Where the code failed, as ``file:line in function``, nearest to the failure last. Calls
+    that are left out can lie between or after them, also a whole exception raised from these.
 
     Only the project's own frames when Sentry marks some, else the last ones. Never the
     exception message, a local variable, a source line or a URL (runbook rule 5). An event of
@@ -297,6 +299,11 @@ def _places(event: Mapping[str, Any]) -> list[str]:
         ),
         [],
     )
+    pages = {
+        urlsplit(str((entry.get("data") or {}).get("url") or "")).path
+        for entry in event.get("entries") or []
+        if entry.get("type") == "request"
+    }
     for value in reversed(values):  # the exception that was raised last comes last
         frames = ((value or {}).get("stacktrace") or {}).get("frames") or []
         own = [f for f in frames if f.get("inApp")] or frames
@@ -305,6 +312,8 @@ def _places(event: Mapping[str, Any]) -> list[str]:
             file, line = str(frame.get("filename") or ""), frame.get("lineNo")
             if not PLACE_FILE.fullmatch(file) or type(line) is not int:
                 continue
+            if any(page.endswith("/" + file.lstrip("/")) for page in pages):
+                continue  # the address of the page itself, also without a full path
             if names_someone(str(frame.get("absPath") or "").strip()):
                 continue
             function = str(frame.get("function") or "")
@@ -360,8 +369,8 @@ def sentry_item(
     places = sentry_places(event or {})
     if places:  # PLACES_HEAD marks a task that has them: it keeps the first ones
         body["description"] += (
-            f"\n{PLACES_HEAD}, the failing call last"
-            " (the message is left out: it can hold personal data):\n"
+            f"\n{PLACES_HEAD}, nearest to the failure last (calls outside plain"
+            " project code and the message are left out: they can hold personal data):\n"
         ) + "\n".join(f"- {p}" for p in places)
     if issue.get("substatus") == "regressed":
         body["status"] = "todo"  # a regression reopens a done task (runbook rule 2)
