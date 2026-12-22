@@ -230,7 +230,7 @@ def github_issues(
 # error has neither (and its bundled file names would not help an agent).
 SERVER_PLATFORMS = ("python", "node")
 IMAGE_FILE = re.compile(
-    r"/(?:app|usr|opt)/(?!(?:.*/)?\.\.?/)[\w./()\[\]+-]{1,300}\.(?:py|[cm]?[jt]sx?)"
+    r"/(?:app|usr|opt)/(?!(?:.*/)?\.{0,2}/)[\w./()\[\]+-]{1,300}\.(?:py|[cm]?[jt]sx?)"
 )
 PLACE_FUNCTION = re.compile(r"[A-Za-z_$<][\w$<>]{0,99}")
 PLACE_FRAMES = 6
