@@ -235,12 +235,13 @@ PLACE_FILE = re.compile(
 )
 PLACE_FUNCTION = re.compile(r"[A-Za-z_$<][\w$<>]{0,99}")  # no dots: a host has them
 # Full paths whose shorter file name can still name a person: a page's address, any other URL
-# than a bundler's own (app:, webpack:), and a home folder.
+# than a bundler's own without a host (app:///, webpack:///, Next.js' webpack://_N_E/), and a home folder.
 PLACE_ELSEWHERE = re.compile(
-    r"(?!(?:app|webpack[\w-]*):)[a-z][a-z0-9+.-]*:|//|(?:.*[/\\])?(?:home|users?|u|profiles?)[/\\]",
+    r"(?!app:///|webpack[\w-]*://(?:_N_E)?/)[a-z][a-z0-9+.-]*:|//|(?:.*[/\\])?(?:home|users?|u|profiles?)[/\\]",
     re.IGNORECASE,
 )
 PLACE_FRAMES = 6
+PLACES_HEAD = "Place in the code at the first event"
 EVENT_FAILURES = 3  # after this many in a row no more events are read in this run
 EVENT_SECONDS = (
     180  # nor after this long: the other sources read within the same deadline
@@ -304,7 +305,7 @@ def sentry_event(
 ) -> Mapping[str, Any] | None:
     """The issue's first event ({} when Sentry holds none any more); None when it could not be read.
 
-    The first one does not change from run to run, so an unchanged issue writes nothing."""
+    The first one seldom changes from run to run (Sentry drops old events one by one)."""
     try:
         response = sentry.get(
             f"/organizations/{org}/issues/{issue['id']}/events/oldest/"
@@ -342,9 +343,9 @@ def sentry_item(
         "priority": 2 if issue["level"] == "fatal" else 3,
     }
     places = sentry_places(event or {})
-    if places:
+    if places:  # PLACES_HEAD marks a task that has them: it keeps the first ones
         body["description"] += (
-            "\nPlace in the code at the first event, the failing call last"
+            f"\n{PLACES_HEAD}, the failing call last"
             " (the message is left out: it can hold personal data):\n"
         ) + "\n".join(f"- {p}" for p in places)
     if issue.get("substatus") == "regressed":
@@ -790,6 +791,8 @@ def changes(item: Item, task: Mapping[str, Any]) -> dict[str, Any]:
     for name in SYNC_FIELDS:
         if name not in item.body or (name == "description" and not item.described):
             continue
+        if name == "description" and PLACES_HEAD in str(task.get(name) or ""):
+            continue  # its places are of an earlier event than any Sentry still holds
         want, have = item.body[name], task.get(name)
         if name == "tags":
             want, have = sorted(want), sorted(have or [])

@@ -161,43 +161,56 @@ def test_sentry_item_names_the_places_in_the_projects_own_code():
         assert private not in json.dumps(item.body)
 
 
-def test_sentry_places_leave_out_whatever_is_not_plainly_code():
-    odd = event(
-        frame("https://site.example/u/someone@example.com/page.js", 1, "f"),
-        frame("/u/someone@example.com", 2, "f"),
-        frame("//cdn.example.com/users/123/app.js", 4, "f"),
-        frame("/Users/alice/project/app.py", 5, "f"),
-        frame("/app//home/alice/app.py", 6, "f"),
-        frame("../../home/alice/app.py", 7, "f"),
-        frame("home/alice/app.py", 9, "f"),
-        frame("/app/Users/alice/app.py", 10, "f"),
-        frame("www.example.com/alice/bundle.js", 11, "f"),
-        frame("/app/static/cdn.example.com/alice/bundle.js", 12, "f"),
-        frame("localhost/alice/bundle.js", 14, "f"),
-        frame("static/[127.0.0.1]/alice/app.js", 15, "f"),
-        frame("app/true.py", True, "f"),
-        frame("/app/accounts/alice/x.js", 16, "f", absPath="https://a.example/x.js"),
-        frame("accounts/alice/x.js", 19, "f", absPath="HTTPS://a.example/x.js"),
-        frame("alice/p/a.js", 20, "f", absPath="file:///Users/alice/p/a.js"),
-        frame("alice/p/b.py", 21, "f", absPath="/home/alice/p/b.py"),
-        frame("alice/p/c.py", 22, "f", absPath="C:\\Users\\alice\\p\\c.py"),
-        frame("alice/page.js", 24, "f", absPath="/profiles/alice/page.js"),
-        frame("src/pack.ts", 23, "f", absPath="webpack-internal:///src/pack.ts"),
-        frame("app/host.py", 17, "alice.dev"),
-        frame("app/method.py", 18, "Store.get", absPath="/srv/app/method.py"),
-        frame("src/app/docs/[...slug]/page.tsx", 13, "Page"),
-        frame("/app/dist/server.mjs", 8, "handle"),
-        frame("app/ok.py", 3, "handler for someone@example.com"),
-        {"filename": "app/no_line.py", "function": "f", "inApp": True},
-    )
-    assert sync.sentry_places(odd) == [
-        "src/pack.ts:23 in f",
-        "app/host.py:17",
-        "app/method.py:18",
-        "src/app/docs/[...slug]/page.tsx:13 in Page",
-        "/app/dist/server.mjs:8 in handle",
-        "app/ok.py:3",
-    ]
+PRIVATE_FRAMES = [
+    ("https://site.example/u/someone@example.com/page.js", None),
+    ("/u/someone@example.com", None),
+    ("//cdn.example.com/users/123/app.js", None),
+    ("/Users/alice/project/app.py", None),
+    ("/app//home/alice/app.py", None),
+    ("../../home/alice/app.py", None),
+    ("home/alice/app.py", None),
+    ("/app/Users/alice/app.py", None),
+    ("www.example.com/alice/bundle.js", None),
+    ("/app/static/cdn.example.com/alice/bundle.js", None),
+    ("localhost/alice/bundle.js", None),
+    ("static/[127.0.0.1]/alice/app.js", None),
+    ("/app/accounts/alice/x.js", "https://a.example/x.js"),
+    ("accounts/alice/x.js", "HTTPS://a.example/x.js"),
+    ("alice/p/a.js", "file:///Users/alice/p/a.js"),
+    ("alice/p/b.py", "/home/alice/p/b.py"),
+    ("alice/p/c.py", "C:\\Users\\alice\\p\\c.py"),
+    ("alice/page.js", "/profiles/alice/page.js"),
+    ("alice/page.js", "app://portal.example/alice/page.js"),
+    ("alice/page.js", "webpack://portal.example/alice/page.js"),
+]
+
+
+@pytest.mark.parametrize(("file", "full"), PRIVATE_FRAMES)
+def test_a_frame_that_can_name_a_person_is_left_out(file, full):
+    # one at a time: the list of places is cut to the last few
+    assert sync.sentry_places(event(frame(file, 1, "f", absPath=full))) == []
+
+
+@pytest.mark.parametrize(
+    ("file", "line", "function", "full", "place"),
+    [
+        ("app/ok.py", 3, "handler for someone@example.com", None, "app/ok.py:3"),
+        ("app/host.py", 17, "alice.dev", None, "app/host.py:17"),
+        ("app/m.py", 18, "get", "/srv/app/m.py", "app/m.py:18 in get"),
+        ("/app/dist/s.mjs", 8, "run", "/app/dist/s.mjs", "/app/dist/s.mjs:8 in run"),
+        ("src/p.ts", 23, "f", "webpack-internal:///src/p.ts", "src/p.ts:23 in f"),
+        ("src/q.ts", 24, "f", "webpack://_N_E/src/q.ts", "src/q.ts:24 in f"),
+        ("src/r.ts", 25, "f", "app:///src/r.ts", "src/r.ts:25 in f"),
+        ("d/[...slug]/page.tsx", 13, "Page", None, "d/[...slug]/page.tsx:13 in Page"),
+        ("app/true.py", True, "f", None, None),
+    ],
+)
+def test_sentry_places_name_plain_code(file, line, function, full, place):
+    found = sync.sentry_places(event(frame(file, line, function, absPath=full)))
+    assert found == ([place] if place else [])
+
+
+def test_sentry_places_take_the_last_few_and_survive_any_shape():
     assert sync.sentry_places({}) == []
     for shape in ([None], [1], ["x"], [{"stacktrace": {"frames": [None]}}], 5):
         broken = {"entries": [{"type": "exception", "data": {"values": shape}}]}
@@ -206,6 +219,13 @@ def test_sentry_places_leave_out_whatever_is_not_plainly_code():
     library = [frame(f"lib/m{n}.py", n, "f", own=False) for n in range(9)]
     assert sync.sentry_places(event(*library))[-1] == "lib/m8.py:8 in f"
     assert len(sync.sentry_places(event(*library))) == sync.PLACE_FRAMES
+
+
+def test_a_task_keeps_the_places_it_has_when_the_first_event_expires():
+    first = sync.sentry_item(SENTRY, event(frame("app/a.py", 5, "f")))
+    later = sync.sentry_item(SENTRY, event(frame("app/b.py", 6, "g")))
+    assert "description" not in sync.changes(later, first.body)
+    assert "description" in sync.changes(later, sync.sentry_item(SENTRY).body)
 
 
 @pytest.mark.parametrize(
