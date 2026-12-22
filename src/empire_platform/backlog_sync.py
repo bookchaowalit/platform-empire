@@ -234,6 +234,12 @@ PLACE_FILE = re.compile(
     r"\w./()\[\]-]{1,200}\.(?:py|[cm]?[jt]sx?|vue|svelte|go|rs|rb|php|java|kt|dart|cs)"
 )
 PLACE_FUNCTION = re.compile(r"[A-Za-z_$<][\w$<>]{0,99}")  # no dots: a host has them
+# Full paths whose shorter file name can still name a person: a page's address, any other URL
+# than a bundler's own (app:, webpack:), and a home folder.
+PLACE_ELSEWHERE = re.compile(
+    r"(?!(?:app|webpack[\w-]*):)[a-z][a-z0-9+.-]*:|//|(?:.*[/\\])?(?:home|users)[/\\]",
+    re.IGNORECASE,
+)
 PLACE_FRAMES = 6
 EVENT_FAILURES = 3  # after this many in a row no more events are read in this run
 EVENT_SECONDS = (
@@ -283,8 +289,8 @@ def _places(event: Mapping[str, Any]) -> list[str]:
             file, line = str(frame.get("filename") or ""), frame.get("lineNo")
             if not PLACE_FILE.fullmatch(file) or type(line) is not int:
                 continue
-            if re.match(r"\s*(?:(?i:https?):)?//", str(frame.get("absPath") or "")):
-                continue  # the file name is the path of a page's address
+            if PLACE_ELSEWHERE.match(str(frame.get("absPath") or "").strip()):
+                continue
             function = str(frame.get("function") or "")
             where = f" in {function}" if PLACE_FUNCTION.fullmatch(function) else ""
             out.append(f"{file}:{line}{where}")

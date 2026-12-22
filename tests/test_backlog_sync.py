@@ -178,6 +178,10 @@ def test_sentry_places_leave_out_whatever_is_not_plainly_code():
         frame("app/true.py", True, "f"),
         frame("/app/accounts/alice/x.js", 16, "f", absPath="https://a.example/x.js"),
         frame("accounts/alice/x.js", 19, "f", absPath="HTTPS://a.example/x.js"),
+        frame("alice/p/a.js", 20, "f", absPath="file:///Users/alice/p/a.js"),
+        frame("alice/p/b.py", 21, "f", absPath="/home/alice/p/b.py"),
+        frame("alice/p/c.py", 22, "f", absPath="C:\\Users\\alice\\p\\c.py"),
+        frame("src/pack.ts", 23, "f", absPath="webpack-internal:///src/pack.ts"),
         frame("app/host.py", 17, "alice.dev"),
         frame("app/method.py", 18, "Store.get", absPath="/srv/app/method.py"),
         frame("src/app/docs/[...slug]/page.tsx", 13, "Page"),
@@ -186,6 +190,7 @@ def test_sentry_places_leave_out_whatever_is_not_plainly_code():
         {"filename": "app/no_line.py", "function": "f", "inApp": True},
     )
     assert sync.sentry_places(odd) == [
+        "src/pack.ts:23 in f",
         "app/host.py:17",
         "app/method.py:18",
         "src/app/docs/[...slug]/page.tsx:13 in Page",
