@@ -108,6 +108,9 @@ class Item:
     first_seen: str | None = (
         None  # Sentry issues: first-seen date (YYYY-MM-DD), for alerts
     )
+    described: bool = (
+        True  # False: the description is for a new task, an old one keeps its own
+    )
 
     @property
     def key(self) -> str:
@@ -225,8 +228,9 @@ def github_issues(
 
 
 # A code place is copied whole or not at all: cleaning a name could leave part of an address in it.
+# Paths inside the project or its container only: a URL or a home folder can name a person.
 PLACE_FILE = re.compile(
-    r"[\w./()\[\]-]{1,200}\.(?:py|[cm]?[jt]sx?|vue|svelte|go|rs|rb|php|java|kt|dart|cs)"
+    r"(?:/app/)?(?!/)(?!.*//)(?!.*\.\./)[\w./()\[\]-]{1,200}\.(?:py|[cm]?[jt]sx?|vue|svelte|go|rs|rb|php|java|kt|dart|cs)"
 )
 PLACE_FUNCTION = re.compile(r"[A-Za-z_$<][\w.$<>]{0,99}")
 PLACE_FRAMES = 6
@@ -264,15 +268,13 @@ def sentry_places(event: Mapping[str, Any]) -> list[str]:
 def sentry_event(
     sentry: httpx.Client, org: str, issue: Mapping[str, Any]
 ) -> Mapping[str, Any] | None:
-    """The issue's first event ({} when Sentry holds none); None when it could not be read.
+    """The issue's first event; None when it could not be read or Sentry holds none any more.
 
     The first one does not change from run to run, so an unchanged issue writes nothing."""
     try:
         response = sentry.get(
             f"/organizations/{org}/issues/{issue['id']}/events/oldest/"
         )
-        if response.status_code == 404:
-            return {}
         response.raise_for_status()
         event = response.json()
     except (httpx.HTTPError, ValueError):
@@ -301,9 +303,7 @@ def sentry_item(
         ),
         "priority": 2 if issue["level"] == "fatal" else 3,
     }
-    if event is None:
-        del body["description"]  # not read this time: what the task says stays
-    elif places := sentry_places(event):
+    if places := sentry_places(event or {}):
         body["description"] += (
             "\nPlace in the code at the first event, the failing call last"
             " (the message is left out: it can hold personal data):\n"
@@ -315,6 +315,7 @@ def sentry_item(
         f"{project}/{issue['id']}",
         body,
         first_seen=str(issue["firstSeen"])[:10],
+        described=event is not None,
     )
 
 
@@ -748,7 +749,7 @@ def changes(item: Item, task: Mapping[str, Any]) -> dict[str, Any]:
     """The sync-owned fields that differ from the stored task."""
     out = {}
     for name in SYNC_FIELDS:
-        if name not in item.body:
+        if name not in item.body or (name == "description" and not item.described):
             continue
         want, have = item.body[name], task.get(name)
         if name == "tags":

@@ -165,10 +165,18 @@ def test_sentry_places_leave_out_whatever_is_not_plainly_code():
     odd = event(
         frame("https://site.example/u/someone@example.com/page.js", 1, "f"),
         frame("/u/someone@example.com", 2, "f"),
+        frame("//cdn.example.com/users/123/app.js", 4, "f"),
+        frame("/Users/alice/project/app.py", 5, "f"),
+        frame("/app//home/alice/app.py", 6, "f"),
+        frame("../../home/alice/app.py", 7, "f"),
+        frame("/app/dist/server.mjs", 8, "handle"),
         frame("app/ok.py", 3, "handler for someone@example.com"),
         {"filename": "app/no_line.py", "function": "f", "inApp": True},
     )
-    assert sync.sentry_places(odd) == ["app/ok.py:3"]
+    assert sync.sentry_places(odd) == [
+        "/app/dist/server.mjs:8 in handle",
+        "app/ok.py:3",
+    ]
     assert sync.sentry_places({}) == []
     assert sync.sentry_places({"entries": [{"type": "exception", "data": None}]}) == []
     library = [frame(f"lib/m{n}.py", n, "f", own=False) for n in range(9)]
@@ -177,16 +185,16 @@ def test_sentry_places_leave_out_whatever_is_not_plainly_code():
 
 
 @pytest.mark.parametrize(
-    ("status", "body", "described"),
+    ("status", "body", "changed"),
     [
-        (200, event(frame("app/a.py", 5, "f")), "- app/a.py:5 in f"),
-        (404, {}, "resolve it in the release."),
-        (500, {}, None),
-        (200, "not an event", None),
+        (200, event(frame("app/a.py", 5, "f")), ["description"]),
+        (404, {}, []),
+        (500, {}, []),
+        (200, "not an event", []),
     ],
 )
 def test_an_event_that_cannot_be_read_leaves_the_description_alone(
-    status, body, described
+    status, body, changed
 ):
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path.endswith("/events/oldest/"):
@@ -197,8 +205,9 @@ def test_an_event_that_cannot_be_read_leaves_the_description_alone(
     report = sync.Report()
     items = sync.collect(["sentry"], None, mock(handler), [], "o", report)
     assert report.counts["errors"] == 0  # the issue still becomes a task
-    text = items[0].body.get("description")
-    assert text is None if described is None else text.endswith(described)
+    assert items[0].body["description"]  # a new task is never without one
+    have = {**items[0].body, "description": "places found on an earlier run"}
+    assert list(sync.changes(items[0], have)) == changed
 
 
 def test_outcome_review_rows_become_tasks_and_placeholders_do_not():
