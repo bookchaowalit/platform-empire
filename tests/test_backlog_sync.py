@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import uuid
+from typing import Any
 
 import httpx
 import pytest
@@ -115,6 +116,206 @@ def test_sentry_item_never_copies_the_exception_message():
     assert "status" not in item.body  # tasks-api keeps a done task done
     regressed = sync.sentry_item({**SENTRY, "substatus": "regressed"})
     assert regressed.body["status"] == "todo"
+
+
+def frame(file: str, line: Any, function: str, own: bool = True, **more: Any) -> dict:
+    return {
+        "filename": file,
+        "absPath": f"/app/{file}",
+        "lineNo": line,
+        "function": function,
+        "inApp": own,
+        **more,
+    }
+
+
+def event(*frames: dict[str, Any]) -> dict[str, Any]:
+    value = {
+        "type": "ValueError",
+        "value": "no repo for someone@example.com",
+        "stacktrace": {"frames": list(frames)},
+    }
+    return {
+        "entries": [
+            {"type": "breadcrumbs", "data": {"values": [{"message": "u-123"}]}},
+            {"type": "exception", "data": {"values": [value]}},
+        ],
+        "user": {"email": "someone@example.com"},
+        "platform": "python",
+    }
+
+
+def test_sentry_item_names_the_places_in_the_projects_own_code():
+    item = sync.sentry_item(
+        SENTRY,
+        event(
+            frame("starlette/routing.py", 10, "app", own=False),
+            frame("awesome_api/app.py", 44, "health", vars={"email": "a@example.com"}),
+            frame("src/app/[locale]/page.tsx", 7, "Page", context=[[7, "secret line"]]),
+        ),
+    )
+    text = item.body["description"]
+    assert text.endswith(
+        "- awesome_api/app.py:44 in health\n- src/app/[locale]/page.tsx:7 in Page"
+    )
+    assert "starlette" not in text
+    for private in ("example.com", "u-123", "secret line"):
+        assert private not in json.dumps(item.body)
+
+
+@pytest.mark.parametrize(
+    ("file", "full"),
+    [
+        ("alice/x.js", None),
+        ("alice/x.js", "https://a.example/alice/x.js"),
+        ("alice/x.js", "app:///alice/x.js"),
+        ("alice/x.js", "webpack:///alice/x.js"),
+        ("alice/x.py", "/home/alice/x.py"),
+        ("alice/x.py", "/Users/alice/x.py"),
+        ("alice/x.py", "C:\\Users\\alice\\x.py"),
+        ("alice/x.py", "/app/../home/alice/x.py"),
+        ("alice/x.py", "/app/%2e%2e/home/alice/x.py"),
+        ("/home/alice/x.py", "/app//home/alice/x.py"),
+        ("//cdn.example/users/alice/x.js", "/app///cdn.example/users/alice/x.js"),
+        ("alice/x.py", "/app/a//alice/x.py"),
+        ("someone@example.com/x.py", "/app/someone@example.com/x.py"),
+        ("other/x.py", "/app/api/x.py"),
+        ("i/x.py", "/app/api/x.py"),
+        ("", "/app/api/x.py"),
+    ],
+)
+def test_only_files_of_the_image_are_code_places(file, full):
+    # one at a time: the list of places is cut to the last few
+    assert sync.sentry_places(event(frame(file, 1, "f", absPath=full))) == []
+
+
+@pytest.mark.parametrize("platform", ["javascript", "other", None])
+def test_only_server_errors_have_code_places(platform):
+    # in a browser a file name can be the address of the page
+    one = event(frame("accounts/alice/x.js", 1, "f"))
+    assert sync.sentry_places(one) == ["accounts/alice/x.js:1 in f"]
+    assert sync.sentry_places({**one, "platform": platform}) == []
+
+
+@pytest.mark.parametrize(
+    ("file", "line", "function", "full", "place"),
+    [
+        ("app/ok.py", 3, "handler for a@example.com", "/app/app/ok.py", "app/ok.py:3"),
+        ("app/host.py", 17, "alice.dev", "/app/app/host.py", "app/host.py:17"),
+        ("server.py", 18, "get", "/app/server.py", "server.py:18 in get"),
+        ("/app/dist/s.mjs", 8, "run", "/app/dist/s.mjs", "/app/dist/s.mjs:8 in run"),
+        ("ssl.py", 9, "read", "/usr/local/lib/python3.12/ssl.py", "ssl.py:9 in read"),
+        (
+            "d/[...s]/page.tsx",
+            13,
+            "P",
+            "/app/d/[...s]/page.tsx",
+            "d/[...s]/page.tsx:13 in P",
+        ),
+        ("app/true.py", True, "f", "/app/app/true.py", None),
+    ],
+)
+def test_sentry_places_name_plain_code(file, line, function, full, place):
+    found = sync.sentry_places(event(frame(file, line, function, absPath=full)))
+    assert found == ([place] if place else [])
+
+
+def test_sentry_places_take_the_last_few_and_survive_any_shape():
+    assert sync.sentry_places({}) == []
+    for shape in ([None], [1], ["x"], [{"stacktrace": {"frames": [None]}}], 5):
+        entry = {"type": "exception", "data": {"values": shape}}
+        assert sync.sentry_places({"platform": "python", "entries": [entry]}) == []
+    for entries in ([None], [{"type": "exception", "data": None}], 5):
+        assert sync.sentry_places({"platform": "python", "entries": entries}) == []
+    library = [frame(f"lib/m{n}.py", n, "f", own=False) for n in range(9)]
+    assert sync.sentry_places(event(*library))[-1] == "lib/m8.py:8 in f"
+    assert len(sync.sentry_places(event(*library))) == sync.PLACE_FRAMES
+
+
+def test_a_task_keeps_the_places_it_has_when_the_first_event_expires():
+    first = sync.sentry_item(SENTRY, event(frame("app/a.py", 5, "f")))
+    later = sync.sentry_item(SENTRY, event(frame("app/b.py", 6, "g")))
+    assert "description" not in sync.changes(later, first.body)
+    assert "description" in sync.changes(later, sync.sentry_item(SENTRY).body)
+    other = sync.Item("outcome-review", "OR-1#1", {"description": "new"})
+    assert "description" in sync.changes(other, {"description": sync.PLACES_HEAD})
+
+
+@pytest.mark.parametrize(
+    ("status", "body", "changed"),
+    [
+        (200, event(frame("app/a.py", 5, "f")), ["description"]),
+        (404, {}, []),
+        (500, {}, []),
+        (200, "not an event", []),
+        (200, {}, []),
+        (200, {"entries": [None]}, []),
+        (200, {"entries": []}, []),
+    ],
+)
+def test_an_event_that_cannot_be_read_leaves_the_description_alone(
+    status, body, changed
+):
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/events/oldest/"):
+            assert request.url.path.endswith("/issues/7798457520/events/oldest/")
+            return httpx.Response(status, json=body)
+        return httpx.Response(200, json=[SENTRY])
+
+    report = sync.Report()
+    items = sync.collect(["sentry"], None, mock(handler), [], "o", report)
+    assert report.counts["errors"] == 0  # the issue still becomes a task
+    assert items[0].body["description"]  # a new task is never without one
+    have = {**items[0].body, "description": "places found on an earlier run"}
+    assert list(sync.changes(items[0], have)) == changed
+
+
+@pytest.mark.parametrize(("status", "reads"), [(500, sync.EVENT_FAILURES), (404, 9)])
+def test_events_that_keep_failing_are_given_up_for_the_run(status, reads):
+    asked = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/events/oldest/"):
+            asked.append(request.url.path)
+            return httpx.Response(status)
+        return httpx.Response(200, json=[{**SENTRY, "id": str(n)} for n in range(9)])
+
+    items = sync.collect(["sentry"], None, mock(handler), [], "o", sync.Report())
+    assert (len(items), len(asked)) == (9, reads)
+
+
+def test_every_issue_gets_its_turn_when_events_fail(monkeypatch):
+    first = set()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/events/oldest/"):
+            first.add(request.url.path)
+            return httpx.Response(500)
+        return httpx.Response(200, json=[{**SENTRY, "id": str(n)} for n in range(9)])
+
+    for hour in range(9):
+        monkeypatch.setattr(sync.time, "time", lambda hour=hour: hour * 3600.0)
+        sync.collect(["sentry"], None, mock(handler), [], "o", sync.Report())
+    assert len(first) == 9
+
+
+def test_slow_events_never_cost_an_issue(monkeypatch):
+    monkeypatch.setattr(sync, "EVENT_SECONDS", 0)
+    order = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        order.append(request.url.path)
+        first = "cursor" not in str(request.url)
+        link = (
+            f'<https://test/next?cursor=1>; rel="next"; results="{str(first).lower()}"'
+        )
+        return httpx.Response(
+            200, json=[{**SENTRY, "id": str(first)}], headers={"link": link}
+        )
+
+    items = sync.collect(["sentry"], None, mock(handler), [], "o", sync.Report())
+    assert len(items) == 2
+    assert not [p for p in order if p.endswith("/events/oldest/")]
 
 
 def test_outcome_review_rows_become_tasks_and_placeholders_do_not():

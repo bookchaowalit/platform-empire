@@ -108,6 +108,7 @@ class Item:
     first_seen: str | None = (
         None  # Sentry issues: first-seen date (YYYY-MM-DD), for alerts
     )
+    described: bool = True  # False: only for a new task; one that has places keeps them
 
     @property
     def key(self) -> str:
@@ -224,7 +225,104 @@ def github_issues(
 # --- Sentry -------------------------------------------------------------------------
 
 
-def sentry_item(issue: Mapping[str, Any]) -> Item:
+# Code places are taken from server errors only, and only of files that ship in the service's
+# container image: there a path is ours, never a page address or a person's folder. A browser
+# error has neither (and its bundled file names would not help an agent).
+SERVER_PLATFORMS = ("python", "node")
+IMAGE_FILE = re.compile(
+    r"/(?:app|usr|opt)/(?!(?:.*/)?\.{0,2}/)[\w./()\[\]+-]{1,300}\.(?:py|[cm]?[jt]sx?)"
+)
+PLACE_FUNCTION = re.compile(r"[A-Za-z_$<][\w$<>]{0,99}")
+PLACE_FRAMES = 6
+PLACES_HEAD = "Place in the code at the first event"
+EVENT_FAILURES = 3  # after this many in a row no more events are read in this run
+EVENT_SECONDS = (
+    180  # nor after this long: the other sources read within the same deadline
+)
+
+
+def sentry_items(sentry: httpx.Client, org: str) -> Iterator[Item]:
+    """One item per issue. Every issue is read before the first event, and events that fail or
+    take long are given up for this run: the issues matter more than their places."""
+    issues, failed = list(sentry_issues(sentry, org)), 0
+    if issues:  # start from another issue every hour, so none is always given up
+        turn = int(time.time() // 3600) % len(issues)
+        issues = issues[turn:] + issues[:turn]
+    until = time.monotonic() + EVENT_SECONDS
+    for issue in issues:
+        event = None
+        if failed < EVENT_FAILURES and time.monotonic() < until:
+            event = sentry_event(sentry, org, issue)
+            failed = failed + 1 if event is None else 0
+        yield sentry_item(issue, event)
+
+
+def sentry_places(event: Mapping[str, Any]) -> list[str]:
+    """Where a server's code failed, as ``file:line in function``, nearest to the failure last.
+
+    Only the project's own frames when Sentry marks some, else the last ones. Never the
+    exception message, a local variable, a source line or a URL (runbook rule 5). An event of
+    another shape has none: it must not stop the sync of the other issues."""
+    if event.get("platform") not in SERVER_PLATFORMS:
+        return []
+    try:
+        return _places(event)
+    except (AttributeError, TypeError, KeyError):
+        return []
+
+
+def _places(event: Mapping[str, Any]) -> list[str]:
+    values = next(
+        (
+            (entry.get("data") or {}).get("values") or []
+            for entry in event.get("entries") or []
+            if entry.get("type") == "exception"
+        ),
+        [],
+    )
+    for value in reversed(values):  # the exception that was raised last comes last
+        frames = ((value or {}).get("stacktrace") or {}).get("frames") or []
+        own = [f for f in frames if f.get("inApp")] or frames
+        out = []
+        for frame in own:
+            file, line = str(frame.get("filename") or ""), frame.get("lineNo")
+            full = str(frame.get("absPath") or "")
+            if type(line) is not int or not IMAGE_FILE.fullmatch(full):
+                continue
+            if not file or not ("/" + full).endswith("/" + file):
+                continue  # the short name must be the end of the full one
+            function = str(frame.get("function") or "")
+            where = f" in {function}" if PLACE_FUNCTION.fullmatch(function) else ""
+            out.append(f"{file}:{line}{where}")
+        if out:
+            return out[-PLACE_FRAMES:]
+    return []
+
+
+def sentry_event(
+    sentry: httpx.Client, org: str, issue: Mapping[str, Any]
+) -> Mapping[str, Any] | None:
+    """The issue's first event ({} when Sentry holds none any more); None when it could not be read.
+
+    The first one seldom changes from run to run (Sentry drops old events one by one)."""
+    try:
+        response = sentry.get(
+            f"/organizations/{org}/issues/{issue['id']}/events/oldest/"
+        )
+        if response.status_code == 404:
+            return {}
+        response.raise_for_status()
+        event = response.json()
+    except (httpx.HTTPError, ValueError):
+        return None
+    if not isinstance(event, dict) or not isinstance(event.get("entries"), list):
+        return None
+    return event
+
+
+def sentry_item(
+    issue: Mapping[str, Any], event: Mapping[str, Any] | None = None
+) -> Item:
     project = issue["project"]["slug"]
     kind = SAFE_LOCATION.sub("", (issue.get("metadata") or {}).get("type") or "")[:80]
     kind = kind or "error"  # never the title: it holds the message
@@ -243,6 +341,12 @@ def sentry_item(issue: Mapping[str, Any]) -> Item:
         ),
         "priority": 2 if issue["level"] == "fatal" else 3,
     }
+    places = sentry_places(event or {})
+    if places:  # PLACES_HEAD marks a task that has them: it keeps the first ones
+        body["description"] += (
+            f"\n{PLACES_HEAD}, nearest to the failure last (the message is"
+            " left out: it can hold personal data; calls outside the image are too):\n"
+        ) + "\n".join(f"- {p}" for p in places)
     if issue.get("substatus") == "regressed":
         body["status"] = "todo"  # a regression reopens a done task (runbook rule 2)
     return Item(
@@ -250,6 +354,7 @@ def sentry_item(issue: Mapping[str, Any]) -> Item:
         f"{project}/{issue['id']}",
         body,
         first_seen=str(issue["firstSeen"])[:10],
+        described=bool(places),
     )
 
 
@@ -683,8 +788,14 @@ def changes(item: Item, task: Mapping[str, Any]) -> dict[str, Any]:
     """The sync-owned fields that differ from the stored task."""
     out = {}
     for name in SYNC_FIELDS:
-        if name not in item.body:
+        if name not in item.body or (name == "description" and not item.described):
             continue
+        if (
+            name == "description"
+            and item.source == "sentry"
+            and PLACES_HEAD in str(task.get(name) or "")
+        ):
+            continue  # its places are of an earlier event than any Sentry still holds
         want, have = item.body[name], task.get(name)
         if name == "tags":
             want, have = sorted(want), sorted(have or [])
@@ -993,7 +1104,10 @@ def collect(
     readers: dict[str, Callable[[], list[Part]]] = {
         "github": lambda: [github_part(g, c) for g, c in groups],
         "sentry": lambda: [
-            (None, lambda: (sentry_item(i) for i in sentry_issues(need(sentry), org)))
+            (
+                None,
+                lambda: sentry_items(need(sentry), org),
+            )
         ],
         "files": lambda: [files_part(g, c) for g, c in groups],
     }
