@@ -225,24 +225,14 @@ def github_issues(
 # --- Sentry -------------------------------------------------------------------------
 
 
-# A code place is copied whole or not at all: cleaning a name could leave part of an address in it.
-# Paths inside the project or its container only: a URL (its host is a folder with a dot in its
-# name; a route folder such as [...slug] is not one) or a home folder can name a person.
-PLACE_FILE = re.compile(
-    r"(?:/app/)?(?!/)(?!.*//)(?!.*\.\./)(?!(?:.*/)?(?!\[{1,2}\.\.\.)[^/]*\.[^/]*/)"
-    r"(?!(?:.*/)?(?i:localhost|home|users?|u|profiles?)/)["
-    r"\w./()\[\]-]{1,200}\.(?:py|[cm]?[jt]sx?|vue|svelte|go|rs|rb|php|java|kt|dart|cs)"
+# Code places are taken from server errors only, and only of files that ship in the service's
+# container image: there a path is ours, never a page address or a person's folder. A browser
+# error has neither (and its bundled file names would not help an agent).
+SERVER_PLATFORMS = ("python", "node")
+IMAGE_FILE = re.compile(
+    r"/(?:app|usr|opt)/(?!(?:.*/)?\.\.?/)[\w./()\[\]+-]{1,300}\.(?:py|[cm]?[jt]sx?)"
 )
-PLACE_FUNCTION = re.compile(r"[A-Za-z_$<][\w$<>]{0,99}")  # no dots: a host has them
-# What a full path may start with: a bundler's own scheme without a host, or a drive letter.
-PATH_START = re.compile(
-    r"\A(?:app:///|webpack[\w-]*://(?:_N_E)?/|[a-z]:(?=[/\\]))", re.IGNORECASE
-)
-# A home folder, or a folder named like a host (cdn.example.com, 127.0.0.1; not python3.12, .venv).
-PRIVATE_FOLDER = re.compile(
-    r"localhost|home|users?|u|profiles?|[\w-][\w.-]*\.[a-z][a-z-]+|\d+(?:\.\d+){3}",
-    re.IGNORECASE,
-)
+PLACE_FUNCTION = re.compile(r"[A-Za-z_$<][\w$<>]{0,99}")
 PLACE_FRAMES = 6
 PLACES_HEAD = "Place in the code at the first event"
 EVENT_FAILURES = 3  # after this many in a row no more events are read in this run
@@ -264,31 +254,14 @@ def sentry_items(sentry: httpx.Client, org: str) -> Iterator[Item]:
         yield sentry_item(issue, event)
 
 
-def page_address(url: str) -> str:
-    """An address to compare: decoded, in lower case, without its query (never parsed: any text
-    can stand here)."""
-    return urllib.parse.unquote(re.split(r"[?#]", url)[0]).lower()
-
-
-def names_someone(full: str) -> bool:
-    """A frame's full path is an address or lies in a home folder: then its shorter file name can
-    still hold a person's name. A colon or @ in a folder is a scheme, port, IPv6 host or login."""
-    path = PATH_START.sub("", urllib.parse.unquote(full))
-    if path.startswith(("//", "\\\\")) or "%" in path:  # (still encoded: encoded twice)
-        return True
-    return any(
-        ":" in folder or "@" in folder or PRIVATE_FOLDER.fullmatch(folder.strip("[]"))
-        for folder in re.split(r"[/\\]", path)[:-1]
-    )
-
-
 def sentry_places(event: Mapping[str, Any]) -> list[str]:
-    """Where the code failed, as ``file:line in function``, nearest to the failure last. Calls
-    that are left out can lie between or after them, also a whole exception raised from these.
+    """Where a server's code failed, as ``file:line in function``, nearest to the failure last.
 
     Only the project's own frames when Sentry marks some, else the last ones. Never the
     exception message, a local variable, a source line or a URL (runbook rule 5). An event of
     another shape has none: it must not stop the sync of the other issues."""
+    if event.get("platform") not in SERVER_PLATFORMS:
+        return []
     try:
         return _places(event)
     except (AttributeError, TypeError, KeyError):
@@ -304,25 +277,17 @@ def _places(event: Mapping[str, Any]) -> list[str]:
         ),
         [],
     )
-    pages = {
-        page_address(str((entry.get("data") or {}).get("url") or ""))
-        for entry in event.get("entries") or []
-        if entry.get("type") == "request"
-    }
     for value in reversed(values):  # the exception that was raised last comes last
         frames = ((value or {}).get("stacktrace") or {}).get("frames") or []
         own = [f for f in frames if f.get("inApp")] or frames
         out = []
         for frame in own:
             file, line = str(frame.get("filename") or ""), frame.get("lineNo")
-            if not PLACE_FILE.fullmatch(file) or type(line) is not int:
+            full = str(frame.get("absPath") or "")
+            if type(line) is not int or not IMAGE_FILE.fullmatch(full):
                 continue
-            if any(
-                page.endswith(page_address("/" + file.lstrip("/"))) for page in pages
-            ):
-                continue  # the address of the page itself, also without a full path
-            if names_someone(str(frame.get("absPath") or "").strip()):
-                continue
+            if not file or not ("/" + full).endswith("/" + file):
+                continue  # the short name must be the end of the full one
             function = str(frame.get("function") or "")
             where = f" in {function}" if PLACE_FUNCTION.fullmatch(function) else ""
             out.append(f"{file}:{line}{where}")
@@ -376,8 +341,8 @@ def sentry_item(
     places = sentry_places(event or {})
     if places:  # PLACES_HEAD marks a task that has them: it keeps the first ones
         body["description"] += (
-            f"\n{PLACES_HEAD}, nearest to the failure last (calls outside plain"
-            " project code and the message are left out: they can hold personal data):\n"
+            f"\n{PLACES_HEAD}, nearest to the failure last (the message is"
+            " left out: it can hold personal data; calls outside the image are too):\n"
         ) + "\n".join(f"- {p}" for p in places)
     if issue.get("substatus") == "regressed":
         body["status"] = "todo"  # a regression reopens a done task (runbook rule 2)

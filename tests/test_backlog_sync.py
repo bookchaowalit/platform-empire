@@ -118,9 +118,10 @@ def test_sentry_item_never_copies_the_exception_message():
     assert regressed.body["status"] == "todo"
 
 
-def frame(file: str, line: int, function: str, own: bool = True, **more: Any) -> dict:
+def frame(file: str, line: Any, function: str, own: bool = True, **more: Any) -> dict:
     return {
         "filename": file,
+        "absPath": f"/app/{file}",
         "lineNo": line,
         "function": function,
         "inApp": own,
@@ -140,6 +141,7 @@ def event(*frames: dict[str, Any]) -> dict[str, Any]:
             {"type": "exception", "data": {"values": [value]}},
         ],
         "user": {"email": "someone@example.com"},
+        "platform": "python",
     }
 
 
@@ -161,64 +163,53 @@ def test_sentry_item_names_the_places_in_the_projects_own_code():
         assert private not in json.dumps(item.body)
 
 
-PRIVATE_FRAMES = [
-    ("https://site.example/u/someone@example.com/page.js", None),
-    ("/u/someone@example.com", None),
-    ("//cdn.example.com/users/123/app.js", None),
-    ("/Users/alice/project/app.py", None),
-    ("/app//home/alice/app.py", None),
-    ("../../home/alice/app.py", None),
-    ("home/alice/app.py", None),
-    ("/app/Users/alice/app.py", None),
-    ("www.example.com/alice/bundle.js", None),
-    ("/app/static/cdn.example.com/alice/bundle.js", None),
-    ("localhost/alice/bundle.js", None),
-    ("static/[127.0.0.1]/alice/app.js", None),
-    ("/app/accounts/alice/x.js", "https://a.example/x.js"),
-    ("accounts/alice/x.js", "HTTPS://a.example/x.js"),
-    ("alice/p/a.js", "file:///Users/alice/p/a.js"),
-    ("alice/p/b.py", "/home/alice/p/b.py"),
-    ("alice/p/c.py", "C:\\Users\\alice\\p\\c.py"),
-    ("alice/page.js", "/profiles/alice/page.js"),
-    ("alice/b.js", "/app/static/cdn.example.com/alice/b.js"),
-    ("alice/b.js", "/app/static/127.0.0.1/alice/b.js"),
-    ("alice/b.js", "/srv/localhost/alice/b.js"),
-    ("alice/b.js", "/app/static/cdn.example.com:8443/alice/b.js"),
-    ("alice/b.js", "/app/static/intranet:8443/alice/b.js"),
-    ("alice/b.js", "/app/static/[2001:db8::1]/alice/b.js"),
-    ("alice/b.js", "/app/static/::1/alice/b.js"),
-    ("alice/b.js", "http://intranet/alice/b.js"),
-    ("alice/b.js", "webpack:///%75sers/alice/b.js"),
-    ("alice/b.js", "webpack:///%2575sers/alice/b.js"),
-    ("alice/b.js", "/app/%68ome%2Falice/b.js"),
-    ("alice/b.js", "blob:http://intranet/alice/b.js"),
-    ("alice/b.js", "\\\\server\\alice\\b.js"),
-    ("alice/b.js", "/app/alice@example/alice/b.js"),
-    ("alice/page.js", "app://portal.example/alice/page.js"),
-    ("alice/page.js", "webpack://portal.example/alice/page.js"),
-]
-
-
-@pytest.mark.parametrize(("file", "full"), PRIVATE_FRAMES)
-def test_a_frame_that_can_name_a_person_is_left_out(file, full):
+@pytest.mark.parametrize(
+    ("file", "full"),
+    [
+        ("alice/x.js", None),
+        ("alice/x.js", "https://a.example/alice/x.js"),
+        ("alice/x.js", "app:///alice/x.js"),
+        ("alice/x.js", "webpack:///alice/x.js"),
+        ("alice/x.py", "/home/alice/x.py"),
+        ("alice/x.py", "/Users/alice/x.py"),
+        ("alice/x.py", "C:\\Users\\alice\\x.py"),
+        ("alice/x.py", "/app/../home/alice/x.py"),
+        ("alice/x.py", "/app/%2e%2e/home/alice/x.py"),
+        ("someone@example.com/x.py", "/app/someone@example.com/x.py"),
+        ("other/x.py", "/app/api/x.py"),
+        ("i/x.py", "/app/api/x.py"),
+        ("", "/app/api/x.py"),
+    ],
+)
+def test_only_files_of_the_image_are_code_places(file, full):
     # one at a time: the list of places is cut to the last few
     assert sync.sentry_places(event(frame(file, 1, "f", absPath=full))) == []
+
+
+@pytest.mark.parametrize("platform", ["javascript", "other", None])
+def test_only_server_errors_have_code_places(platform):
+    # in a browser a file name can be the address of the page
+    one = event(frame("accounts/alice/x.js", 1, "f"))
+    assert sync.sentry_places(one) == ["accounts/alice/x.js:1 in f"]
+    assert sync.sentry_places({**one, "platform": platform}) == []
 
 
 @pytest.mark.parametrize(
     ("file", "line", "function", "full", "place"),
     [
-        ("app/ok.py", 3, "handler for someone@example.com", None, "app/ok.py:3"),
-        ("app/host.py", 17, "alice.dev", None, "app/host.py:17"),
-        ("app/m.py", 18, "get", "/srv/app/m.py", "app/m.py:18 in get"),
-        ("w/z.py", 10, "go", "D:\\srv\\w\\z.py", "w/z.py:10 in go"),
-        ("x/y.py", 9, "go", "/v/.venv/lib/python3.12/x/y.py", "x/y.py:9 in go"),
+        ("app/ok.py", 3, "handler for a@example.com", "/app/app/ok.py", "app/ok.py:3"),
+        ("app/host.py", 17, "alice.dev", "/app/app/host.py", "app/host.py:17"),
+        ("server.py", 18, "get", "/app/server.py", "server.py:18 in get"),
         ("/app/dist/s.mjs", 8, "run", "/app/dist/s.mjs", "/app/dist/s.mjs:8 in run"),
-        ("src/p.ts", 23, "f", "webpack-internal:///src/p.ts", "src/p.ts:23 in f"),
-        ("src/q.ts", 24, "f", "webpack://_N_E/src/q.ts", "src/q.ts:24 in f"),
-        ("src/r.ts", 25, "f", "app:///src/r.ts", "src/r.ts:25 in f"),
-        ("d/[...slug]/page.tsx", 13, "Page", None, "d/[...slug]/page.tsx:13 in Page"),
-        ("app/true.py", True, "f", None, None),
+        ("ssl.py", 9, "read", "/usr/local/lib/python3.12/ssl.py", "ssl.py:9 in read"),
+        (
+            "d/[...s]/page.tsx",
+            13,
+            "P",
+            "/app/d/[...s]/page.tsx",
+            "d/[...s]/page.tsx:13 in P",
+        ),
+        ("app/true.py", True, "f", "/app/app/true.py", None),
     ],
 )
 def test_sentry_places_name_plain_code(file, line, function, full, place):
@@ -226,27 +217,13 @@ def test_sentry_places_name_plain_code(file, line, function, full, place):
     assert found == ([place] if place else [])
 
 
-@pytest.mark.parametrize(
-    "url",
-    [
-        "https://a.example/app/accounts/alice/x.js",
-        "https://a.example/app/accounts/%61lice/X.js?q=1#top",
-        "https://[invalid/app/accounts/alice/x.js",
-    ],
-)
-def test_the_address_of_the_page_is_never_a_place(url):
-    for file in ("/app/accounts/alice/x.js", "accounts/alice/x.js"):
-        page = event(frame("src/ok.js", 1, "f"), frame(file, 2, "f"))
-        page["entries"].append({"type": "request", "data": {"url": url}})
-        assert sync.sentry_places(page) == ["src/ok.js:1 in f"]
-
-
 def test_sentry_places_take_the_last_few_and_survive_any_shape():
     assert sync.sentry_places({}) == []
     for shape in ([None], [1], ["x"], [{"stacktrace": {"frames": [None]}}], 5):
-        broken = {"entries": [{"type": "exception", "data": {"values": shape}}]}
-        assert sync.sentry_places(broken) == []
-    assert sync.sentry_places({"entries": [{"type": "exception", "data": None}]}) == []
+        entry = {"type": "exception", "data": {"values": shape}}
+        assert sync.sentry_places({"platform": "python", "entries": [entry]}) == []
+    for entries in ([None], [{"type": "exception", "data": None}], 5):
+        assert sync.sentry_places({"platform": "python", "entries": entries}) == []
     library = [frame(f"lib/m{n}.py", n, "f", own=False) for n in range(9)]
     assert sync.sentry_places(event(*library))[-1] == "lib/m8.py:8 in f"
     assert len(sync.sentry_places(event(*library))) == sync.PLACE_FRAMES
