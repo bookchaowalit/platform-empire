@@ -470,6 +470,157 @@
         "title": "ConceptRef",
         "type": "object"
       },
+      "DecisionItem": {
+        "description": "One thing a person has to decide, read from the task and role-suggestion rows as they are.",
+        "properties": {
+          "decision": {
+            "anyOf": [
+              {
+                "enum": [
+                  "accepted",
+                  "dismissed"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Decision"
+          },
+          "evidence_ref": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Role review: the source registry. Blocked task: the task's external link",
+            "title": "Evidence Ref"
+          },
+          "id": {
+            "description": "`<kind>:<row id>`: the same value for as long as the role suggestion or task row exists. A role decision is `role-review:<suggestion id>@<event id>`, or `role-review:<suggestion id>@0` when it was made before decision events were written; neither ever changes",
+            "title": "Id",
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "role-review",
+              "blocked-task"
+            ],
+            "title": "Kind",
+            "type": "string"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Role review: the suggestion's match reason. Blocked task: the task's notes",
+            "title": "Reason"
+          },
+          "requested_action": {
+            "enum": [
+              "review-role-suggestion",
+              "unblock-task"
+            ],
+            "title": "Requested Action",
+            "type": "string"
+          },
+          "role_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Role Id"
+          },
+          "status": {
+            "enum": [
+              "pending",
+              "decided"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "task_id": {
+            "format": "uuid",
+            "title": "Task Id",
+            "type": "string"
+          },
+          "task_number": {
+            "title": "Task Number",
+            "type": "integer"
+          },
+          "task_status": {
+            "enum": [
+              "todo",
+              "in_progress",
+              "done",
+              "blocked",
+              "cancelled"
+            ],
+            "title": "Task Status",
+            "type": "string"
+          },
+          "task_title": {
+            "title": "Task Title",
+            "type": "string"
+          },
+          "task_urn": {
+            "title": "Task Urn",
+            "type": "string"
+          },
+          "updated_at": {
+            "format": "date-time",
+            "title": "Updated At",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "kind",
+          "status",
+          "decision",
+          "requested_action",
+          "reason",
+          "evidence_ref",
+          "role_id",
+          "task_id",
+          "task_urn",
+          "task_number",
+          "task_title",
+          "task_status",
+          "updated_at"
+        ],
+        "title": "DecisionItem",
+        "type": "object"
+      },
+      "DecisionQueue": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/DecisionItem"
+            },
+            "title": "Items",
+            "type": "array"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "title": "DecisionQueue",
+        "type": "object"
+      },
       "Dependency": {
         "properties": {
           "dependency_type": {
@@ -4409,6 +4560,178 @@
         "tags": [
           "catalog"
         ]
+      }
+    },
+    "/v1/decision-queue": {
+      "get": {
+        "description": "What waits for a person, in one list: role suggestions to review and blocked tasks.\n\nRead only: it answers from the rows as they are, grants nothing and performs none of the\nrequested actions. Every role review decision stays in the history (`decided`), one item\nper decision, read from the event written with it: reopening or withdrawing the suggestion\ndoes not remove it, and neither does deleting the task. An item shows its task as it is\nnow, or as it last was when the task is deleted. A decision made before those events were\nwritten gets its event when its suggestion next changes or goes, and keeps its identifier\n(`role-review:<suggestion id>@0`). A blocked task has no history here, it leaves the queue\nwhen its status changes.",
+        "operationId": "decision_queue_v1_decision_queue_get",
+        "parameters": [
+          {
+            "description": "`decided` and `all` include the history",
+            "in": "query",
+            "name": "status",
+            "required": false,
+            "schema": {
+              "default": "pending",
+              "description": "`decided` and `all` include the history",
+              "enum": [
+                "pending",
+                "decided",
+                "all"
+              ],
+              "title": "Status",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "kind",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "role-review",
+                    "blocked-task"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Kind"
+            }
+          },
+          {
+            "in": "query",
+            "name": "task",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maximum": 9223372036854775807,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Task"
+            }
+          },
+          {
+            "in": "query",
+            "name": "include_archived",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Include Archived",
+              "type": "boolean"
+            }
+          },
+          {
+            "in": "query",
+            "name": "offset",
+            "required": false,
+            "schema": {
+              "default": 0,
+              "maximum": 9223372036854775807,
+              "minimum": 0,
+              "title": "Offset",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 200,
+              "maximum": 500,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "header",
+            "name": "authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-empire-channel",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Empire-Channel"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DecisionQueue"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Decision Queue"
       }
     },
     "/v1/task-assignments": {

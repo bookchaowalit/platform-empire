@@ -6,12 +6,15 @@ workspace and the narrow write permissions.
 
 from __future__ import annotations
 
+import json
 import uuid
 from datetime import date, timedelta
+from pathlib import Path
 
 import pytest
 from conftest import add_member, create_workspace, delegate
 from fastapi.testclient import TestClient
+from jsonschema import Draft202012Validator, FormatChecker
 from tasks_api.app import create_app
 from tasks_api.auth import TokenVerifier
 
@@ -518,3 +521,465 @@ def test_dependencies_are_idempotent_and_validated(setup):
         ).status_code
         == 403
     )
+
+
+def test_decision_queue_lists_what_waits_for_a_person(setup, cluster):
+    client, headers, owner, _made, ids = setup
+    router = headers(sub=ids["bot"], delegation=ids["router"])
+    reader = headers(sub=ids["bot"], delegation=ids["reader"])
+    registry = "docs/ROLE-TASK-ROUTING.yaml"
+
+    def new(**body):
+        made = client.post("/v1/tasks", json=body, headers=owner)
+        assert made.status_code == 201, made.text
+        return made.json()
+
+    routed = new(title="Queue: needs a role")
+    blocked = new(
+        title="Queue: stuck",
+        status="blocked",
+        notes="Pick the vendor",
+        external_url="https://example.test/issue/1",
+    )
+    for role in ("role.a", "role.b"):
+        client.put(
+            f"/v1/tasks/{routed['id']}/role-suggestions",
+            headers=router,
+            json={
+                "role_id": role,
+                "source_registry": registry,
+                "confidence": "high",
+                "match_reason": f"title names {role}",
+            },
+        )
+
+    def queue(caller=owner, **params):
+        response = client.get("/v1/decision-queue", params=params, headers=caller)
+        assert response.status_code == 200, response.text
+        return response.json()["items"]
+
+    def side_effects():
+        with cluster.connect("postgres") as conn:
+            return conn.execute(
+                "SELECT (SELECT count(*) FROM tasks.outbox), (SELECT count(*) FROM platform.executions),"
+                " (SELECT count(*) FROM platform.approvals), (SELECT count(*) FROM platform.delegations),"
+                " (SELECT max(version) FROM tasks.tasks WHERE id = ANY(%s::uuid[])),"
+                " (SELECT max(updated_at) FROM tasks.task_role_suggestions WHERE task_id = %s)",
+                ([routed["id"], blocked["id"]], routed["id"]),
+            ).fetchone()
+
+    before = side_effects()
+    mine = [routed["number"], blocked["number"]]
+    pending = [i for i in queue() if i["task_number"] in mine]
+    assert [
+        (i["kind"], i["status"], i["requested_action"], i["role_id"]) for i in pending
+    ] == [
+        ("role-review", "pending", "review-role-suggestion", "role.a"),
+        ("role-review", "pending", "review-role-suggestion", "role.b"),
+        ("blocked-task", "pending", "unblock-task", None),
+    ]
+    first, second, stuck = pending
+    assert first["reason"] == "title names role.a"
+    assert first["evidence_ref"] == registry
+    assert first["decision"] is None
+    assert (first["task_id"], first["task_urn"], first["task_title"]) == (
+        routed["id"],
+        routed["urn"],
+        "Queue: needs a role",
+    )
+    assert stuck == {
+        "id": f"blocked-task:{blocked['id']}",
+        "kind": "blocked-task",
+        "status": "pending",
+        "decision": None,
+        "requested_action": "unblock-task",
+        "reason": "Pick the vendor",
+        "evidence_ref": "https://example.test/issue/1",
+        "role_id": None,
+        "task_id": blocked["id"],
+        "task_urn": blocked["urn"],
+        "task_number": blocked["number"],
+        "task_title": "Queue: stuck",
+        "task_status": "blocked",
+        "updated_at": stuck["updated_at"],
+    }
+    # A delegated reader sees the same queue; filters narrow it.
+    assert [
+        i["id"] for i in queue(reader, task=routed["number"], kind="role-review")
+    ] == [first["id"], second["id"]]
+    assert [i["id"] for i in queue(kind="blocked-task", task=blocked["number"])] == [
+        stuck["id"]
+    ]
+    assert [i["id"] for i in queue(task=routed["number"], limit=1, offset=1)] == [
+        second["id"]
+    ]
+    assert queue(task=999_999_999) == []
+    assert queue(task=routed["number"], status="decided") == []
+    assert (
+        client.get(
+            "/v1/decision-queue", params={"status": "granted"}, headers=owner
+        ).status_code
+        == 422
+    )
+    # Reading the queue did nothing: no execution, event, approval, delegation, task or review change.
+    assert side_effects() == before
+
+    # A review keeps the identifier and moves the item from the queue to the history;
+    # a resync with new evidence keeps the identifier too.
+    client.patch(
+        f"/v1/tasks/{routed['id']}/role-suggestions",
+        headers=router,
+        json={
+            "role_id": "role.a",
+            "source_registry": registry,
+            "review_status": "dismissed",
+        },
+    )
+    client.put(
+        f"/v1/tasks/{routed['id']}/role-suggestions",
+        headers=router,
+        json={
+            "role_id": "role.b",
+            "source_registry": registry,
+            "confidence": "low",
+            "match_reason": "resynced",
+        },
+    )
+    assert [(i["id"], i["reason"]) for i in queue(task=routed["number"])] == [
+        (second["id"], "resynced")
+    ]
+    history = queue(task=routed["number"], status="decided")
+    assert [
+        (i["status"], i["decision"], i["role_id"], i["reason"], i["evidence_ref"])
+        for i in history
+    ] == [("decided", "dismissed", "role.a", "title names role.a", registry)]
+    dismissed = history[0]["id"]
+    assert dismissed.startswith(first["id"] + "@")
+    assert [i["id"] for i in queue(task=routed["number"], status="all")] == [
+        dismissed,
+        second["id"],
+    ]
+
+    # The history outlives the row's status: a reopened review is pending again under its own
+    # identifier and its earlier decision stays; a second decision and a withdrawal keep both.
+    def review(status):
+        done = client.patch(
+            f"/v1/tasks/{routed['id']}/role-suggestions",
+            headers=router,
+            json={
+                "role_id": "role.a",
+                "source_registry": registry,
+                "review_status": status,
+            },
+        )
+        assert done.status_code == 200, done.text
+
+    review("suggested")
+    assert [i["id"] for i in queue(task=routed["number"])] == [
+        first["id"],
+        second["id"],
+    ]
+    assert [i["id"] for i in queue(task=routed["number"], status="decided")] == [
+        dismissed
+    ]
+    review("accepted")
+    review("accepted")  # nothing changes, so nothing is added to the history
+    withdrawn = client.delete(
+        f"/v1/tasks/{routed['id']}/role-suggestions",
+        params={"role_id": "role.a", "source_registry": registry},
+        headers=router,
+    )
+    assert withdrawn.json() == {"outcome": "removed"}
+    history = queue(task=routed["number"], status="decided")
+    assert sorted((i["decision"], i["id"] == dismissed) for i in history) == [
+        ("accepted", False),
+        ("dismissed", True),
+    ]
+    assert all(i["id"].startswith(first["id"] + "@") for i in history)
+    assert [i["id"] for i in queue(task=routed["number"])] == [second["id"]]
+    for huge in (2**63, 10**30):
+        assert (
+            client.get(
+                "/v1/decision-queue", params={"offset": huge}, headers=owner
+            ).status_code
+            == 422
+        )
+    assert queue(offset=2**63 - 1) == []
+
+    # Archived tasks are left out unless asked for; a task that is no longer blocked leaves the queue.
+    archived = client.post(
+        f"/v1/tasks/{routed['id']}/archive", json={"reason": "done"}, headers=owner
+    )
+    assert archived.status_code == 200, archived.text
+    assert queue(task=routed["number"], status="all") == []
+    assert len(queue(task=routed["number"], status="all", include_archived=True)) == 3
+    moved = client.patch(
+        f"/v1/tasks/{blocked['id']}", json={"status": "in_progress"}, headers=owner
+    )
+    assert moved.status_code == 200, moved.text
+    assert queue(task=blocked["number"], status="all") == []
+
+
+def test_role_decisions_from_put_and_patch_follow_the_event_contract(setup, cluster):
+    client, headers, owner, _made, ids = setup
+    router = headers(sub=ids["bot"], delegation=ids["router"])
+    task = client.post(
+        "/v1/tasks", json={"title": "Queue: decided on arrival"}, headers=owner
+    ).json()
+    suggestion = {"role_id": "role.c", "source_registry": "docs/ROLES.yaml"}
+    path = f"/v1/tasks/{task['id']}/role-suggestions"
+    put = client.put(
+        path,
+        headers=router,
+        json={
+            **suggestion,
+            "confidence": "high",
+            "match_reason": "named in the title",
+            "review_status": "accepted",
+        },
+    )
+    assert put.json() == {"outcome": "created"}
+    patched = client.patch(
+        path, headers=router, json={**suggestion, "review_status": "dismissed"}
+    )
+    assert patched.json() == {"outcome": "updated"}
+    withdrawn = client.delete(path, params=suggestion, headers=router)
+    assert withdrawn.json() == {"outcome": "removed"}
+
+    with cluster.connect("postgres") as conn:
+        events = [
+            json.loads(row[0])
+            for row in conn.execute(
+                "SELECT row_to_json(o)::text FROM tasks.outbox o"
+                " WHERE subject = %s AND type = 'tasks.task.role-suggested' ORDER BY occurred_at, id",
+                (task["urn"],),
+            )
+        ]
+    contract = Path(__file__).parents[1] / "contracts/tasks/v1/event.schema.json"
+    schema = json.loads(contract.read_text(encoding="utf-8"))
+    checker = Draft202012Validator(schema, format_checker=FormatChecker())
+    for event in events:
+        checker.validate(event)
+    decisions = [event["payload"].get("decision") for event in events]
+    assert [d and d["review_status"] for d in decisions] == [
+        "accepted",
+        "dismissed",
+        None,
+    ]
+    assert decisions[0]["suggestion_id"] == decisions[1]["suggestion_id"]
+    history = client.get(
+        "/v1/decision-queue",
+        params={"task": task["number"], "status": "all"},
+        headers=owner,
+    ).json()["items"]
+    seen = sorted((i["decision"], i["reason"], i["evidence_ref"]) for i in history)
+    assert seen == [
+        ("accepted", "named in the title", "docs/ROLES.yaml"),
+        ("dismissed", "named in the title", "docs/ROLES.yaml"),
+    ]
+
+
+def test_decision_history_keeps_earlier_reviews_and_outlives_the_task(setup, cluster):
+    client, headers, owner, _made, ids = setup
+    router = headers(sub=ids["bot"], delegation=ids["router"])
+    registry = "docs/ROLES.yaml"
+    task = client.post(
+        "/v1/tasks", json={"title": "Queue: reviewed before events"}, headers=owner
+    ).json()
+    path = f"/v1/tasks/{task['id']}/role-suggestions"
+
+    def history():
+        response = client.get(
+            "/v1/decision-queue",
+            params={"task": task["number"], "status": "decided"},
+            headers=owner,
+        )
+        assert response.status_code == 200, response.text
+        return response.json()["items"]
+
+    def decisions():
+        return sorted((i["role_id"], i["decision"]) for i in history())
+
+    # Reviews from before decision events were written: the row holds the only record.
+    earlier = [
+        ("role.p", "accepted"),
+        ("role.q", "accepted"),
+        ("role.r", "dismissed"),
+        ("role.s", "accepted"),
+    ]
+    for role, status in earlier:
+        made = client.put(
+            path,
+            headers=router,
+            json={
+                "role_id": role,
+                "source_registry": registry,
+                "confidence": "high",
+                "match_reason": f"names {role}",
+                "review_status": status,
+            },
+        )
+        assert made.json() == {"outcome": "created"}
+    with cluster.connect("postgres") as conn:
+        conn.execute("DELETE FROM tasks.outbox WHERE subject = %s", (task["urn"],))
+        conn.commit()
+    assert decisions() == earlier
+    decided_at = {i["role_id"]: i["updated_at"] for i in history()}
+    first_ids = {i["role_id"]: i["id"] for i in history()}
+    assert all(i.endswith("@0") for i in first_ids.values())
+
+    # Reopened, decided again, withdrawn: the earlier decision stays each time.
+    def review(role, status):
+        done = client.patch(
+            path,
+            headers=router,
+            json={
+                "role_id": role,
+                "source_registry": registry,
+                "review_status": status,
+            },
+        )
+        assert done.json() == {"outcome": "updated"}, done.text
+
+    # A resync with new evidence keeps the reason and time the decision was made with.
+    resynced = client.put(
+        path,
+        headers=router,
+        json={
+            "role_id": "role.s",
+            "source_registry": registry,
+            "confidence": "low",
+            "match_reason": "resynced",
+        },
+    )
+    assert resynced.json() == {"outcome": "updated"}
+    assert [
+        (i["id"], i["reason"], i["updated_at"])
+        for i in history()
+        if i["role_id"] == "role.s"
+    ] == [(first_ids["role.s"], "names role.s", decided_at["role.s"])]
+
+    review("role.p", "suggested")
+    assert decisions() == earlier
+    # The event written late carries the time of the decision.
+    kept = {i["role_id"]: i["updated_at"] for i in history()}
+    assert kept["role.p"] == decided_at["role.p"]
+    review("role.q", "dismissed")
+    assert decisions() == sorted([*earlier, ("role.q", "dismissed")])
+    withdrawn = client.delete(
+        path, params={"role_id": "role.r", "source_registry": registry}, headers=router
+    )
+    assert withdrawn.json() == {"outcome": "removed"}
+    assert decisions() == sorted([*earlier, ("role.q", "dismissed")])
+    review("role.p", "accepted")  # the late event is written once
+    everything = sorted([*earlier, ("role.p", "accepted"), ("role.q", "dismissed")])
+    assert decisions() == everything
+
+    # The late event never changes the identifier the decision had before it.
+    assert {
+        i["role_id"]: i["id"] for i in history() if i["id"].endswith("@0")
+    } == first_ids
+
+    # Deleting the task keeps every decision under its identifier, and shows the task as it
+    # last was: renamed and completed after the reviews, not as it was when an event was written.
+    renamed = client.patch(
+        f"/v1/tasks/{task['id']}",
+        json={"title": "Queue: renamed after the reviews", "status": "done"},
+        headers=owner,
+    )
+    assert renamed.status_code == 200, renamed.text
+    task = renamed.json()
+    before = history()
+    deleted = client.delete(f"/v1/tasks/{task['id']}", headers=owner)
+    assert deleted.status_code == 204, deleted.text
+    after = history()
+    assert decisions() == everything
+    assert sorted(i["id"] for i in after) == sorted(i["id"] for i in before)
+    assert len({i["id"] for i in after}) == len(after)
+    assert {
+        (
+            i["task_id"],
+            i["task_number"],
+            i["task_title"],
+            i["task_status"],
+            i["task_urn"],
+        )
+        for i in after
+    } == {(task["id"], task["number"], task["title"], "done", task["urn"])}
+    pending = client.get(
+        "/v1/decision-queue", params={"task": task["number"]}, headers=owner
+    )
+    assert pending.json()["items"] == []
+
+    # A task deleted while archived stays out of the history unless archived ones are asked for.
+    shelved = client.post(
+        "/v1/tasks", json={"title": "Queue: archived, then deleted"}, headers=owner
+    ).json()
+    made = client.put(
+        f"/v1/tasks/{shelved['id']}/role-suggestions",
+        headers=router,
+        json={
+            "role_id": "role.p",
+            "source_registry": registry,
+            "confidence": "high",
+            "match_reason": "names role.p",
+            "review_status": "accepted",
+        },
+    )
+    assert made.json() == {"outcome": "created"}
+    archived = client.post(
+        f"/v1/tasks/{shelved['id']}/archive", json={"reason": "done"}, headers=owner
+    )
+    assert archived.status_code == 200, archived.text
+    assert client.delete(f"/v1/tasks/{shelved['id']}", headers=owner).status_code == 204
+    for include_archived, count in ((False, 0), (True, 1)):
+        seen = client.get(
+            "/v1/decision-queue",
+            params={
+                "task": shelved["number"],
+                "status": "all",
+                "include_archived": include_archived,
+            },
+            headers=owner,
+        )
+        assert len(seen.json()["items"]) == count
+    too_big = client.get("/v1/decision-queue", params={"task": 2**63}, headers=owner)
+    assert too_big.status_code == 422
+
+    with cluster.connect("postgres") as conn:
+        events = [
+            json.loads(row[0])
+            for row in conn.execute(
+                "SELECT row_to_json(o)::text FROM tasks.outbox o WHERE subject = %s",
+                (task["urn"],),
+            )
+        ]
+    contract = Path(__file__).parents[1] / "contracts/tasks/v1/event.schema.json"
+    checker = Draft202012Validator(
+        json.loads(contract.read_text(encoding="utf-8")), format_checker=FormatChecker()
+    )
+    for event in events:
+        checker.validate(event)
+
+
+def test_decision_queue_is_closed_to_other_workspaces_and_callers_without_read(setup):
+    client, headers, owner, _made, ids = setup
+    task = client.post(
+        "/v1/tasks",
+        json={"title": "Queue: private", "status": "blocked"},
+        headers=owner,
+    ).json()
+    mine = client.get(
+        "/v1/decision-queue", params={"task": task["number"]}, headers=owner
+    ).json()["items"]
+    assert [i["id"] for i in mine] == [f"blocked-task:{task['id']}"]
+    outsider = headers(sub=ids["other"].owner, workspace=ids["other"].id)
+    for params in ({}, {"status": "all"}, {"task": task["number"]}):
+        seen = client.get("/v1/decision-queue", params=params, headers=outsider)
+        assert (seen.status_code, seen.json()["items"]) == (200, []), params
+    # A member with no delegation holds no read permission; no token gets no answer at all.
+    assert (
+        client.get("/v1/decision-queue", headers=headers(sub=ids["bot"])).status_code
+        == 403
+    )
+    assert client.get("/v1/decision-queue").status_code == 401
