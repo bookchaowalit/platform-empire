@@ -234,12 +234,13 @@ PLACE_FILE = re.compile(
     r"\w./()\[\]-]{1,200}\.(?:py|[cm]?[jt]sx?|vue|svelte|go|rs|rb|php|java|kt|dart|cs)"
 )
 PLACE_FUNCTION = re.compile(r"[A-Za-z_$<][\w$<>]{0,99}")  # no dots: a host has them
-# Full paths whose shorter file name can still name a person: a page's address, any other URL
-# than a bundler's own without a host (app:///, webpack:///, Next.js' webpack://_N_E/), a home folder, and a
-# folder named like a host (cdn.example.com, 127.0.0.1; not python3.12 or .venv).
-PLACE_ELSEWHERE = re.compile(
-    r"(?!app:///|webpack[\w-]*://(?:_N_E)?/)[a-z][a-z0-9+.-]*:|//|(?:.*[/\\])?"
-    r"(?:localhost|home|users?|u|profiles?|[\w-][\w.-]*\.[a-z][a-z-]+|\[?\d+(?:\.\d+){3}\]?)[/\\]",
+# What a full path may start with: a bundler's own scheme without a host, or a drive letter.
+PATH_START = re.compile(
+    r"\A(?:app:///|webpack[\w-]*://(?:_N_E)?/|[a-z]:(?=[/\\]))", re.IGNORECASE
+)
+# A home folder, or a folder named like a host (cdn.example.com, 127.0.0.1; not python3.12, .venv).
+PRIVATE_FOLDER = re.compile(
+    r"localhost|home|users?|u|profiles?|[\w-][\w.-]*\.[a-z][a-z-]+|\d+(?:\.\d+){3}",
     re.IGNORECASE,
 )
 PLACE_FRAMES = 6
@@ -261,6 +262,18 @@ def sentry_items(sentry: httpx.Client, org: str) -> Iterator[Item]:
             event = sentry_event(sentry, org, issue)
             failed = failed + 1 if event is None else 0
         yield sentry_item(issue, event)
+
+
+def names_someone(full: str) -> bool:
+    """A frame's full path is an address or lies in a home folder: then its shorter file name can
+    still hold a person's name. A colon or @ in a folder is a scheme, port, IPv6 host or login."""
+    path = PATH_START.sub("", full)
+    if path.startswith(("//", "\\\\")):
+        return True
+    return any(
+        ":" in folder or "@" in folder or PRIVATE_FOLDER.fullmatch(folder.strip("[]"))
+        for folder in re.split(r"[/\\]", path)[:-1]
+    )
 
 
 def sentry_places(event: Mapping[str, Any]) -> list[str]:
@@ -292,7 +305,7 @@ def _places(event: Mapping[str, Any]) -> list[str]:
             file, line = str(frame.get("filename") or ""), frame.get("lineNo")
             if not PLACE_FILE.fullmatch(file) or type(line) is not int:
                 continue
-            if PLACE_ELSEWHERE.match(str(frame.get("absPath") or "").strip()):
+            if names_someone(str(frame.get("absPath") or "").strip()):
                 continue
             function = str(frame.get("function") or "")
             where = f" in {function}" if PLACE_FUNCTION.fullmatch(function) else ""
