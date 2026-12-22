@@ -180,6 +180,9 @@ PRIVATE_FRAMES = [
     ("alice/p/b.py", "/home/alice/p/b.py"),
     ("alice/p/c.py", "C:\\Users\\alice\\p\\c.py"),
     ("alice/page.js", "/profiles/alice/page.js"),
+    ("alice/b.js", "/app/static/cdn.example.com/alice/b.js"),
+    ("alice/b.js", "/app/static/127.0.0.1/alice/b.js"),
+    ("alice/b.js", "/srv/localhost/alice/b.js"),
     ("alice/page.js", "app://portal.example/alice/page.js"),
     ("alice/page.js", "webpack://portal.example/alice/page.js"),
 ]
@@ -197,6 +200,7 @@ def test_a_frame_that_can_name_a_person_is_left_out(file, full):
         ("app/ok.py", 3, "handler for someone@example.com", None, "app/ok.py:3"),
         ("app/host.py", 17, "alice.dev", None, "app/host.py:17"),
         ("app/m.py", 18, "get", "/srv/app/m.py", "app/m.py:18 in get"),
+        ("x/y.py", 9, "go", "/v/.venv/lib/python3.12/x/y.py", "x/y.py:9 in go"),
         ("/app/dist/s.mjs", 8, "run", "/app/dist/s.mjs", "/app/dist/s.mjs:8 in run"),
         ("src/p.ts", 23, "f", "webpack-internal:///src/p.ts", "src/p.ts:23 in f"),
         ("src/q.ts", 24, "f", "webpack://_N_E/src/q.ts", "src/q.ts:24 in f"),
@@ -226,6 +230,8 @@ def test_a_task_keeps_the_places_it_has_when_the_first_event_expires():
     later = sync.sentry_item(SENTRY, event(frame("app/b.py", 6, "g")))
     assert "description" not in sync.changes(later, first.body)
     assert "description" in sync.changes(later, sync.sentry_item(SENTRY).body)
+    other = sync.Item("outcome-review", "OR-1#1", {"description": "new"})
+    assert "description" in sync.changes(other, {"description": sync.PLACES_HEAD})
 
 
 @pytest.mark.parametrize(

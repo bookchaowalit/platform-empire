@@ -235,9 +235,11 @@ PLACE_FILE = re.compile(
 )
 PLACE_FUNCTION = re.compile(r"[A-Za-z_$<][\w$<>]{0,99}")  # no dots: a host has them
 # Full paths whose shorter file name can still name a person: a page's address, any other URL
-# than a bundler's own without a host (app:///, webpack:///, Next.js' webpack://_N_E/), and a home folder.
+# than a bundler's own without a host (app:///, webpack:///, Next.js' webpack://_N_E/), a home folder, and a
+# folder named like a host (cdn.example.com, 127.0.0.1; not python3.12 or .venv).
 PLACE_ELSEWHERE = re.compile(
-    r"(?!app:///|webpack[\w-]*://(?:_N_E)?/)[a-z][a-z0-9+.-]*:|//|(?:.*[/\\])?(?:home|users?|u|profiles?)[/\\]",
+    r"(?!app:///|webpack[\w-]*://(?:_N_E)?/)[a-z][a-z0-9+.-]*:|//|(?:.*[/\\])?"
+    r"(?:localhost|home|users?|u|profiles?|[\w-][\w.-]*\.[a-z][a-z-]+|\[?\d+(?:\.\d+){3}\]?)[/\\]",
     re.IGNORECASE,
 )
 PLACE_FRAMES = 6
@@ -791,7 +793,11 @@ def changes(item: Item, task: Mapping[str, Any]) -> dict[str, Any]:
     for name in SYNC_FIELDS:
         if name not in item.body or (name == "description" and not item.described):
             continue
-        if name == "description" and PLACES_HEAD in str(task.get(name) or ""):
+        if (
+            name == "description"
+            and item.source == "sentry"
+            and PLACES_HEAD in str(task.get(name) or "")
+        ):
             continue  # its places are of an earlier event than any Sentry still holds
         want, have = item.body[name], task.get(name)
         if name == "tags":
