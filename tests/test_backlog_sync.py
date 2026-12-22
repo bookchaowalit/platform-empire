@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import uuid
+from typing import Any
 
 import httpx
 import pytest
@@ -115,6 +116,89 @@ def test_sentry_item_never_copies_the_exception_message():
     assert "status" not in item.body  # tasks-api keeps a done task done
     regressed = sync.sentry_item({**SENTRY, "substatus": "regressed"})
     assert regressed.body["status"] == "todo"
+
+
+def frame(file: str, line: int, function: str, own: bool = True, **more: Any) -> dict:
+    return {
+        "filename": file,
+        "lineNo": line,
+        "function": function,
+        "inApp": own,
+        **more,
+    }
+
+
+def event(*frames: dict[str, Any]) -> dict[str, Any]:
+    value = {
+        "type": "ValueError",
+        "value": "no repo for someone@example.com",
+        "stacktrace": {"frames": list(frames)},
+    }
+    return {
+        "entries": [
+            {"type": "breadcrumbs", "data": {"values": [{"message": "u-123"}]}},
+            {"type": "exception", "data": {"values": [value]}},
+        ],
+        "user": {"email": "someone@example.com"},
+    }
+
+
+def test_sentry_item_names_the_places_in_the_projects_own_code():
+    item = sync.sentry_item(
+        SENTRY,
+        event(
+            frame("starlette/routing.py", 10, "app", own=False),
+            frame("awesome_api/app.py", 44, "health", vars={"email": "a@example.com"}),
+            frame("src/app/[locale]/page.tsx", 7, "Page", context=[[7, "secret line"]]),
+        ),
+    )
+    text = item.body["description"]
+    assert text.endswith(
+        "- awesome_api/app.py:44 in health\n- src/app/[locale]/page.tsx:7 in Page"
+    )
+    assert "starlette" not in text
+    for private in ("example.com", "u-123", "secret line"):
+        assert private not in json.dumps(item.body)
+
+
+def test_sentry_places_leave_out_whatever_is_not_plainly_code():
+    odd = event(
+        frame("https://site.example/u/someone@example.com/page.js", 1, "f"),
+        frame("/u/someone@example.com", 2, "f"),
+        frame("app/ok.py", 3, "handler for someone@example.com"),
+        {"filename": "app/no_line.py", "function": "f", "inApp": True},
+    )
+    assert sync.sentry_places(odd) == ["app/ok.py:3"]
+    assert sync.sentry_places({}) == []
+    assert sync.sentry_places({"entries": [{"type": "exception", "data": None}]}) == []
+    library = [frame(f"lib/m{n}.py", n, "f", own=False) for n in range(9)]
+    assert sync.sentry_places(event(*library))[-1] == "lib/m8.py:8 in f"
+    assert len(sync.sentry_places(event(*library))) == sync.PLACE_FRAMES
+
+
+@pytest.mark.parametrize(
+    ("status", "body", "described"),
+    [
+        (200, event(frame("app/a.py", 5, "f")), "- app/a.py:5 in f"),
+        (404, {}, "resolve it in the release."),
+        (500, {}, None),
+        (200, "not an event", None),
+    ],
+)
+def test_an_event_that_cannot_be_read_leaves_the_description_alone(
+    status, body, described
+):
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/events/oldest/"):
+            assert request.url.path.endswith("/issues/7798457520/events/oldest/")
+            return httpx.Response(status, json=body)
+        return httpx.Response(200, json=[SENTRY])
+
+    report = sync.Report()
+    items = sync.collect(["sentry"], None, mock(handler), [], "o", report)
+    assert report.counts["errors"] == 0  # the issue still becomes a task
+    text = items[0].body.get("description")
+    assert text is None if described is None else text.endswith(described)
 
 
 def test_outcome_review_rows_become_tasks_and_placeholders_do_not():

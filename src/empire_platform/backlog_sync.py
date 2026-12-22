@@ -224,7 +224,65 @@ def github_issues(
 # --- Sentry -------------------------------------------------------------------------
 
 
-def sentry_item(issue: Mapping[str, Any]) -> Item:
+# A code place is copied whole or not at all: cleaning a name could leave part of an address in it.
+PLACE_FILE = re.compile(
+    r"[\w./()\[\]-]{1,200}\.(?:py|[cm]?[jt]sx?|vue|svelte|go|rs|rb|php|java|kt|dart|cs)"
+)
+PLACE_FUNCTION = re.compile(r"[A-Za-z_$<][\w.$<>]{0,99}")
+PLACE_FRAMES = 6
+
+
+def sentry_places(event: Mapping[str, Any]) -> list[str]:
+    """Where the code failed, as ``file:line in function``, the failing call last.
+
+    Only the project's own frames when Sentry marks some, else the last ones. Never the
+    exception message, a local variable, a source line or a URL (runbook rule 5)."""
+    values = next(
+        (
+            (entry.get("data") or {}).get("values") or []
+            for entry in event.get("entries") or []
+            if entry.get("type") == "exception"
+        ),
+        [],
+    )
+    for value in reversed(values):  # the exception that was raised last comes last
+        frames = ((value or {}).get("stacktrace") or {}).get("frames") or []
+        own = [f for f in frames if f.get("inApp")] or frames
+        out = []
+        for frame in own:
+            file, line = str(frame.get("filename") or ""), frame.get("lineNo")
+            if not PLACE_FILE.fullmatch(file) or not isinstance(line, int):
+                continue
+            function = str(frame.get("function") or "")
+            where = f" in {function}" if PLACE_FUNCTION.fullmatch(function) else ""
+            out.append(f"{file}:{line}{where}")
+        if out:
+            return out[-PLACE_FRAMES:]
+    return []
+
+
+def sentry_event(
+    sentry: httpx.Client, org: str, issue: Mapping[str, Any]
+) -> Mapping[str, Any] | None:
+    """The issue's first event ({} when Sentry holds none); None when it could not be read.
+
+    The first one does not change from run to run, so an unchanged issue writes nothing."""
+    try:
+        response = sentry.get(
+            f"/organizations/{org}/issues/{issue['id']}/events/oldest/"
+        )
+        if response.status_code == 404:
+            return {}
+        response.raise_for_status()
+        event = response.json()
+    except (httpx.HTTPError, ValueError):
+        return None
+    return event if isinstance(event, dict) else None
+
+
+def sentry_item(
+    issue: Mapping[str, Any], event: Mapping[str, Any] | None = None
+) -> Item:
     project = issue["project"]["slug"]
     kind = SAFE_LOCATION.sub("", (issue.get("metadata") or {}).get("type") or "")[:80]
     kind = kind or "error"  # never the title: it holds the message
@@ -243,6 +301,13 @@ def sentry_item(issue: Mapping[str, Any]) -> Item:
         ),
         "priority": 2 if issue["level"] == "fatal" else 3,
     }
+    if event is None:
+        del body["description"]  # not read this time: what the task says stays
+    elif places := sentry_places(event):
+        body["description"] += (
+            "\nPlace in the code at the first event, the failing call last"
+            " (the message is left out: it can hold personal data):\n"
+        ) + "\n".join(f"- {p}" for p in places)
     if issue.get("substatus") == "regressed":
         body["status"] = "todo"  # a regression reopens a done task (runbook rule 2)
     return Item(
@@ -993,7 +1058,13 @@ def collect(
     readers: dict[str, Callable[[], list[Part]]] = {
         "github": lambda: [github_part(g, c) for g, c in groups],
         "sentry": lambda: [
-            (None, lambda: (sentry_item(i) for i in sentry_issues(need(sentry), org)))
+            (
+                None,
+                lambda: (
+                    sentry_item(i, sentry_event(need(sentry), org, i))
+                    for i in sentry_issues(need(sentry), org)
+                ),
+            )
         ],
         "files": lambda: [files_part(g, c) for g, c in groups],
     }
