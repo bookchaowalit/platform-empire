@@ -233,18 +233,24 @@ PLACE_FILE = re.compile(
     r"(?!(?:.*/)?(?i:localhost|home|users?|u|profiles?)/)["
     r"\w./()\[\]-]{1,200}\.(?:py|[cm]?[jt]sx?|vue|svelte|go|rs|rb|php|java|kt|dart|cs)"
 )
-PLACE_FUNCTION = re.compile(r"[A-Za-z_$<][\w.$<>]{0,99}")
+# Class.method or Object.<anonymous>, but no name of more parts: that could be a host.
+PLACE_FUNCTION = re.compile(r"[A-Za-z_$<][\w$<>]{0,79}(?:\.[\w$<>]{1,79})?")
 PLACE_FRAMES = 6
 EVENT_FAILURES = 3  # after this many in a row no more events are read in this run
+EVENT_SECONDS = (
+    180  # nor after this long: the other sources read within the same deadline
+)
 
 
 def sentry_items(sentry: httpx.Client, org: str) -> Iterator[Item]:
-    """One item per issue. Events that keep failing are given up for this run: they share the
-    read budget with the other sources, and the issues matter more than their places."""
-    failed = 0
-    for issue in sentry_issues(sentry, org):
-        event = sentry_event(sentry, org, issue) if failed < EVENT_FAILURES else None
-        if failed < EVENT_FAILURES:
+    """One item per issue. Every issue is read before the first event, and events that fail or
+    take long are given up for this run: the issues matter more than their places."""
+    issues, failed = list(sentry_issues(sentry, org)), 0
+    until = time.monotonic() + EVENT_SECONDS
+    for issue in issues:
+        event = None
+        if failed < EVENT_FAILURES and time.monotonic() < until:
+            event = sentry_event(sentry, org, issue)
             failed = failed + 1 if event is None else 0
         yield sentry_item(issue, event)
 
@@ -278,6 +284,8 @@ def _places(event: Mapping[str, Any]) -> list[str]:
             file, line = str(frame.get("filename") or ""), frame.get("lineNo")
             if not PLACE_FILE.fullmatch(file) or type(line) is not int:
                 continue
+            if re.match(r"\s*(?:https?:)?//", str(frame.get("absPath") or "")):
+                continue  # the file name is the path of a page's address
             function = str(frame.get("function") or "")
             where = f" in {function}" if PLACE_FUNCTION.fullmatch(function) else ""
             out.append(f"{file}:{line}{where}")

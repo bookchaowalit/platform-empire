@@ -176,12 +176,17 @@ def test_sentry_places_leave_out_whatever_is_not_plainly_code():
         frame("localhost/alice/bundle.js", 14, "f"),
         frame("static/[127.0.0.1]/alice/app.js", 15, "f"),
         frame("app/true.py", True, "f"),
+        frame("/app/accounts/alice/x.js", 16, "f", absPath="https://a.example/x.js"),
+        frame("app/host.py", 17, "www.alice.example.com"),
+        frame("app/method.py", 18, "Store.get", absPath="/srv/app/method.py"),
         frame("src/app/docs/[...slug]/page.tsx", 13, "Page"),
         frame("/app/dist/server.mjs", 8, "handle"),
         frame("app/ok.py", 3, "handler for someone@example.com"),
         {"filename": "app/no_line.py", "function": "f", "inApp": True},
     )
     assert sync.sentry_places(odd) == [
+        "app/host.py:17",
+        "app/method.py:18 in Store.get",
         "src/app/docs/[...slug]/page.tsx:13 in Page",
         "/app/dist/server.mjs:8 in handle",
         "app/ok.py:3",
@@ -237,6 +242,25 @@ def test_events_that_keep_failing_are_given_up_for_the_run(status, reads):
 
     items = sync.collect(["sentry"], None, mock(handler), [], "o", sync.Report())
     assert (len(items), len(asked)) == (9, reads)
+
+
+def test_slow_events_never_cost_an_issue(monkeypatch):
+    monkeypatch.setattr(sync, "EVENT_SECONDS", 0)
+    order = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        order.append(request.url.path)
+        first = "cursor" not in str(request.url)
+        link = (
+            f'<https://test/next?cursor=1>; rel="next"; results="{str(first).lower()}"'
+        )
+        return httpx.Response(
+            200, json=[{**SENTRY, "id": str(first)}], headers={"link": link}
+        )
+
+    items = sync.collect(["sentry"], None, mock(handler), [], "o", sync.Report())
+    assert len(items) == 2
+    assert not [p for p in order if p.endswith("/events/oldest/")]
 
 
 def test_outcome_review_rows_become_tasks_and_placeholders_do_not():
