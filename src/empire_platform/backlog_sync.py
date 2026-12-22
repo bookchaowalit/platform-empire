@@ -229,11 +229,24 @@ def github_issues(
 # Paths inside the project or its container only: a URL (its host is a folder with a dot in its
 # name; a route folder such as [...slug] is not one) or a home folder can name a person.
 PLACE_FILE = re.compile(
-    r"(?:/app/)?(?!/)(?!.*//)(?!.*\.\./)(?!(?:.*/)?[^/\[][^/]*\.[^/]*/)(?!(?:.*/)?(?i:home|users?|u|profiles?)/)["
+    r"(?:/app/)?(?!/)(?!.*//)(?!.*\.\./)(?!(?:.*/)?(?!\[{1,2}\.\.\.)[^/]*\.[^/]*/)"
+    r"(?!(?:.*/)?(?i:localhost|home|users?|u|profiles?)/)["
     r"\w./()\[\]-]{1,200}\.(?:py|[cm]?[jt]sx?|vue|svelte|go|rs|rb|php|java|kt|dart|cs)"
 )
 PLACE_FUNCTION = re.compile(r"[A-Za-z_$<][\w.$<>]{0,99}")
 PLACE_FRAMES = 6
+EVENT_FAILURES = 3  # after this many in a row no more events are read in this run
+
+
+def sentry_items(sentry: httpx.Client, org: str) -> Iterator[Item]:
+    """One item per issue. Events that keep failing are given up for this run: they share the
+    read budget with the other sources, and the issues matter more than their places."""
+    failed = 0
+    for issue in sentry_issues(sentry, org):
+        event = sentry_event(sentry, org, issue) if failed < EVENT_FAILURES else None
+        if failed < EVENT_FAILURES:
+            failed = failed + 1 if event is None else 0
+        yield sentry_item(issue, event)
 
 
 def sentry_places(event: Mapping[str, Any]) -> list[str]:
@@ -263,7 +276,7 @@ def _places(event: Mapping[str, Any]) -> list[str]:
         out = []
         for frame in own:
             file, line = str(frame.get("filename") or ""), frame.get("lineNo")
-            if not PLACE_FILE.fullmatch(file) or not isinstance(line, int):
+            if not PLACE_FILE.fullmatch(file) or type(line) is not int:
                 continue
             function = str(frame.get("function") or "")
             where = f" in {function}" if PLACE_FUNCTION.fullmatch(function) else ""
@@ -276,13 +289,15 @@ def _places(event: Mapping[str, Any]) -> list[str]:
 def sentry_event(
     sentry: httpx.Client, org: str, issue: Mapping[str, Any]
 ) -> Mapping[str, Any] | None:
-    """The issue's first event; None when it could not be read or Sentry holds none any more.
+    """The issue's first event ({} when Sentry holds none any more); None when it could not be read.
 
     The first one does not change from run to run, so an unchanged issue writes nothing."""
     try:
         response = sentry.get(
             f"/organizations/{org}/issues/{issue['id']}/events/oldest/"
         )
+        if response.status_code == 404:
+            return {}
         response.raise_for_status()
         event = response.json()
     except (httpx.HTTPError, ValueError):
@@ -1072,10 +1087,7 @@ def collect(
         "sentry": lambda: [
             (
                 None,
-                lambda: (
-                    sentry_item(i, sentry_event(need(sentry), org, i))
-                    for i in sentry_issues(need(sentry), org)
-                ),
+                lambda: sentry_items(need(sentry), org),
             )
         ],
         "files": lambda: [files_part(g, c) for g, c in groups],

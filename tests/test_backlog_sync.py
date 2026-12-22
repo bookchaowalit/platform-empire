@@ -173,6 +173,9 @@ def test_sentry_places_leave_out_whatever_is_not_plainly_code():
         frame("/app/Users/alice/app.py", 10, "f"),
         frame("www.example.com/alice/bundle.js", 11, "f"),
         frame("/app/static/cdn.example.com/alice/bundle.js", 12, "f"),
+        frame("localhost/alice/bundle.js", 14, "f"),
+        frame("static/[127.0.0.1]/alice/app.js", 15, "f"),
+        frame("app/true.py", True, "f"),
         frame("src/app/docs/[...slug]/page.tsx", 13, "Page"),
         frame("/app/dist/server.mjs", 8, "handle"),
         frame("app/ok.py", 3, "handler for someone@example.com"),
@@ -220,6 +223,20 @@ def test_an_event_that_cannot_be_read_leaves_the_description_alone(
     assert items[0].body["description"]  # a new task is never without one
     have = {**items[0].body, "description": "places found on an earlier run"}
     assert list(sync.changes(items[0], have)) == changed
+
+
+@pytest.mark.parametrize(("status", "reads"), [(500, sync.EVENT_FAILURES), (404, 9)])
+def test_events_that_keep_failing_are_given_up_for_the_run(status, reads):
+    asked = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/events/oldest/"):
+            asked.append(request.url.path)
+            return httpx.Response(status)
+        return httpx.Response(200, json=[{**SENTRY, "id": str(n)} for n in range(9)])
+
+    items = sync.collect(["sentry"], None, mock(handler), [], "o", sync.Report())
+    assert (len(items), len(asked)) == (9, reads)
 
 
 def test_outcome_review_rows_become_tasks_and_placeholders_do_not():
