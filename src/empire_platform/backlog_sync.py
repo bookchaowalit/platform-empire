@@ -245,6 +245,9 @@ def sentry_items(sentry: httpx.Client, org: str) -> Iterator[Item]:
     """One item per issue. Every issue is read before the first event, and events that fail or
     take long are given up for this run: the issues matter more than their places."""
     issues, failed = list(sentry_issues(sentry, org)), 0
+    if issues:  # start from another issue every hour, so none is always given up
+        turn = int(time.time() // 3600) % len(issues)
+        issues = issues[turn:] + issues[:turn]
     until = time.monotonic() + EVENT_SECONDS
     for issue in issues:
         event = None

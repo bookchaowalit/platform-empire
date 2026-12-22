@@ -284,6 +284,21 @@ def test_events_that_keep_failing_are_given_up_for_the_run(status, reads):
     assert (len(items), len(asked)) == (9, reads)
 
 
+def test_every_issue_gets_its_turn_when_events_fail(monkeypatch):
+    first = set()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/events/oldest/"):
+            first.add(request.url.path)
+            return httpx.Response(500)
+        return httpx.Response(200, json=[{**SENTRY, "id": str(n)} for n in range(9)])
+
+    for hour in range(9):
+        monkeypatch.setattr(sync.time, "time", lambda hour=hour: hour * 3600.0)
+        sync.collect(["sentry"], None, mock(handler), [], "o", sync.Report())
+    assert len(first) == 9
+
+
 def test_slow_events_never_cost_an_issue(monkeypatch):
     monkeypatch.setattr(sync, "EVENT_SECONDS", 0)
     order = []
