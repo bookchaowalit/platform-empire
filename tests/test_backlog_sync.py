@@ -172,11 +172,14 @@ def test_sentry_places_leave_out_whatever_is_not_plainly_code():
         frame("home/alice/app.py", 9, "f"),
         frame("/app/Users/alice/app.py", 10, "f"),
         frame("www.example.com/alice/bundle.js", 11, "f"),
+        frame("/app/static/cdn.example.com/alice/bundle.js", 12, "f"),
+        frame("src/app/docs/[...slug]/page.tsx", 13, "Page"),
         frame("/app/dist/server.mjs", 8, "handle"),
         frame("app/ok.py", 3, "handler for someone@example.com"),
         {"filename": "app/no_line.py", "function": "f", "inApp": True},
     )
     assert sync.sentry_places(odd) == [
+        "src/app/docs/[...slug]/page.tsx:13 in Page",
         "/app/dist/server.mjs:8 in handle",
         "app/ok.py:3",
     ]
@@ -198,6 +201,8 @@ def test_sentry_places_leave_out_whatever_is_not_plainly_code():
         (500, {}, []),
         (200, "not an event", []),
         (200, {}, []),
+        (200, {"entries": [None]}, []),
+        (200, {"entries": []}, []),
     ],
 )
 def test_an_event_that_cannot_be_read_leaves_the_description_alone(

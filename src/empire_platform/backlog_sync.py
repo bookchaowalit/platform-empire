@@ -108,9 +108,7 @@ class Item:
     first_seen: str | None = (
         None  # Sentry issues: first-seen date (YYYY-MM-DD), for alerts
     )
-    described: bool = (
-        True  # False: the description is for a new task, an old one keeps its own
-    )
+    described: bool = True  # False: only for a new task; one that has places keeps them
 
     @property
     def key(self) -> str:
@@ -228,10 +226,10 @@ def github_issues(
 
 
 # A code place is copied whole or not at all: cleaning a name could leave part of an address in it.
-# Paths inside the project or its container only: a URL (its host is a first folder with a dot in
-# it) or a home folder can name a person.
+# Paths inside the project or its container only: a URL (its host is a folder with a dot in its
+# name; a route folder such as [...slug] is not one) or a home folder can name a person.
 PLACE_FILE = re.compile(
-    r"(?:/app/)?(?!/)(?!.*//)(?!.*\.\./)(?![^/]*\.[^/]*/)(?!(?:.*/)?(?i:home|users?|u|profiles?)/)["
+    r"(?:/app/)?(?!/)(?!.*//)(?!.*\.\./)(?!(?:.*/)?[^/\[][^/]*\.[^/]*/)(?!(?:.*/)?(?i:home|users?|u|profiles?)/)["
     r"\w./()\[\]-]{1,200}\.(?:py|[cm]?[jt]sx?|vue|svelte|go|rs|rb|php|java|kt|dart|cs)"
 )
 PLACE_FUNCTION = re.compile(r"[A-Za-z_$<][\w.$<>]{0,99}")
@@ -315,7 +313,8 @@ def sentry_item(
         ),
         "priority": 2 if issue["level"] == "fatal" else 3,
     }
-    if places := sentry_places(event or {}):
+    places = sentry_places(event or {})
+    if places:
         body["description"] += (
             "\nPlace in the code at the first event, the failing call last"
             " (the message is left out: it can hold personal data):\n"
@@ -327,7 +326,7 @@ def sentry_item(
         f"{project}/{issue['id']}",
         body,
         first_seen=str(issue["firstSeen"])[:10],
-        described=event is not None,
+        described=bool(places),
     )
 
 
