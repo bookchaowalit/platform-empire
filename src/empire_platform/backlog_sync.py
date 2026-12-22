@@ -228,9 +228,11 @@ def github_issues(
 
 
 # A code place is copied whole or not at all: cleaning a name could leave part of an address in it.
-# Paths inside the project or its container only: a URL or a home folder can name a person.
+# Paths inside the project or its container only: a URL (its host is a first folder with a dot in
+# it) or a home folder can name a person.
 PLACE_FILE = re.compile(
-    r"(?:/app/)?(?!/)(?!.*//)(?!.*\.\./)[\w./()\[\]-]{1,200}\.(?:py|[cm]?[jt]sx?|vue|svelte|go|rs|rb|php|java|kt|dart|cs)"
+    r"(?:/app/)?(?!/)(?!.*//)(?!.*\.\./)(?![^/]*\.[^/]*/)(?!(?:.*/)?(?i:home|users?|u|profiles?)/)["
+    r"\w./()\[\]-]{1,200}\.(?:py|[cm]?[jt]sx?|vue|svelte|go|rs|rb|php|java|kt|dart|cs)"
 )
 PLACE_FUNCTION = re.compile(r"[A-Za-z_$<][\w.$<>]{0,99}")
 PLACE_FRAMES = 6
@@ -240,7 +242,15 @@ def sentry_places(event: Mapping[str, Any]) -> list[str]:
     """Where the code failed, as ``file:line in function``, the failing call last.
 
     Only the project's own frames when Sentry marks some, else the last ones. Never the
-    exception message, a local variable, a source line or a URL (runbook rule 5)."""
+    exception message, a local variable, a source line or a URL (runbook rule 5). An event of
+    another shape has none: it must not stop the sync of the other issues."""
+    try:
+        return _places(event)
+    except (AttributeError, TypeError, KeyError):
+        return []
+
+
+def _places(event: Mapping[str, Any]) -> list[str]:
     values = next(
         (
             (entry.get("data") or {}).get("values") or []
@@ -279,7 +289,9 @@ def sentry_event(
         event = response.json()
     except (httpx.HTTPError, ValueError):
         return None
-    return event if isinstance(event, dict) else None
+    if not isinstance(event, dict) or not isinstance(event.get("entries"), list):
+        return None
+    return event
 
 
 def sentry_item(

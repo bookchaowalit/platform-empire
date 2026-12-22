@@ -169,6 +169,9 @@ def test_sentry_places_leave_out_whatever_is_not_plainly_code():
         frame("/Users/alice/project/app.py", 5, "f"),
         frame("/app//home/alice/app.py", 6, "f"),
         frame("../../home/alice/app.py", 7, "f"),
+        frame("home/alice/app.py", 9, "f"),
+        frame("/app/Users/alice/app.py", 10, "f"),
+        frame("www.example.com/alice/bundle.js", 11, "f"),
         frame("/app/dist/server.mjs", 8, "handle"),
         frame("app/ok.py", 3, "handler for someone@example.com"),
         {"filename": "app/no_line.py", "function": "f", "inApp": True},
@@ -178,6 +181,9 @@ def test_sentry_places_leave_out_whatever_is_not_plainly_code():
         "app/ok.py:3",
     ]
     assert sync.sentry_places({}) == []
+    for shape in ([None], [1], ["x"], [{"stacktrace": {"frames": [None]}}], 5):
+        broken = {"entries": [{"type": "exception", "data": {"values": shape}}]}
+        assert sync.sentry_places(broken) == []
     assert sync.sentry_places({"entries": [{"type": "exception", "data": None}]}) == []
     library = [frame(f"lib/m{n}.py", n, "f", own=False) for n in range(9)]
     assert sync.sentry_places(event(*library))[-1] == "lib/m8.py:8 in f"
@@ -191,6 +197,7 @@ def test_sentry_places_leave_out_whatever_is_not_plainly_code():
         (404, {}, []),
         (500, {}, []),
         (200, "not an event", []),
+        (200, {}, []),
     ],
 )
 def test_an_event_that_cannot_be_read_leaves_the_description_alone(
