@@ -65,8 +65,10 @@ All three need only `tasks.task:read` and stay inside the token's workspace.
 - `GET /v1/tasks/number/{number}`: one task by its number (`/v1/tasks/{uuid}` is unchanged).
 - `GET /v1/tasks/lookup?numbers=721&numbers=722`: up to 100 numbers. Each one is `found` or
   `not_found` (a number of another workspace is `not_found` too), with the task, what it waits for
-  (`dependencies`, `blocked_by`), `blocked_reasons` and its links. It says nothing about a running
-  agent or host, because that is not stored here.
+  (`dependencies`, `blocked_by`), `blocked_reasons` and its links. A dependency of any type blocks
+  until it is done or cancelled, as in the agent queue. At most 50 dependencies (unfinished first)
+  and 50 links a task; `dependencies_truncated` and `links_truncated` say when there are more. It
+  says nothing about a running agent or host, because that is not stored here.
 - `GET /v1/tasks`: `limit` is at most 200. While `next_cursor` is not null, send it as `after`, or
   as `before` with `order=-number` (newest first).
 

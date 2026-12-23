@@ -106,7 +106,9 @@ MAX_TASK_NUMBER = (
     2**63 - 1
 )  # legacy_id is a bigint: a larger number is a 422, not a database error
 MAX_LOOKUP_NUMBERS = 100
-MAX_LOOKUP_LINKS = 50  # per task; links_truncated says when there are more
+# Per task; dependencies_truncated and links_truncated say when there are more.
+MAX_LOOKUP_DEPENDENCIES = 50
+MAX_LOOKUP_LINKS = 50
 
 
 class TaskCreate(BaseModel):
@@ -384,9 +386,16 @@ class TaskLookupItem(BaseModel):
     number: int
     outcome: Literal["found", "not_found"]
     task: Task | None = None
-    dependencies: list[TaskDependency] = Field(default_factory=list)
+    dependencies: list[TaskDependency] = Field(
+        default_factory=list, description="Unfinished ones first, then by number"
+    )
+    dependencies_truncated: bool = Field(
+        default=False, description="More exist: read them from /v1/task-dependencies"
+    )
     blocked_by: list[int] = Field(
-        default_factory=list, description="Unfinished tasks this one waits for"
+        default_factory=list,
+        description="Listed dependencies that are not done or cancelled, whatever their type"
+        " (the rule of the agent queue); empty once this task is done or cancelled",
     )
     blocked_reasons: list[Literal["status_blocked", "waiting_on_dependencies"]] = Field(
         default_factory=list,
@@ -1020,11 +1029,12 @@ def create_app(
             ).fetchall()
             ids = [row["id"] for row in rows]
             waits = conn.execute(
-                "SELECT x.task_id, d.legacy_id AS number, d.title, d.status, x.dependency_type,"
+                "SELECT w.* FROM unnest(%s::uuid[]) AS wanted(id) CROSS JOIN LATERAL ("
+                " SELECT x.task_id, d.legacy_id AS number, d.title, d.status, x.dependency_type,"
                 " d.status IN ('done', 'cancelled') AS finished"
                 " FROM tasks.task_dependencies x JOIN tasks.tasks d ON d.id = x.depends_on_task_id"
-                " WHERE x.task_id = ANY(%s::uuid[]) ORDER BY d.legacy_id",
-                (ids,),
+                " WHERE x.task_id = wanted.id ORDER BY finished, d.legacy_id LIMIT %s) w",
+                (ids, MAX_LOOKUP_DEPENDENCIES + 1),
             ).fetchall()
             links = conn.execute(
                 "SELECT l.* FROM unnest(%s::uuid[]) AS wanted(id) CROSS JOIN LATERAL ("
@@ -1048,17 +1058,20 @@ def create_app(
                 for link in links
                 if link["task_id"] == row["id"]
             ]
-            blocked_by = [d.number for d in dependencies if not d.finished]
+            listed = dependencies[:MAX_LOOKUP_DEPENDENCIES]
+            over = row["status"] in ("done", "cancelled")
+            blocked_by = [d.number for d in listed if not (over or d.finished)]
             reasons: list[Literal["status_blocked", "waiting_on_dependencies"]] = []
             if row["status"] == "blocked":
                 reasons.append("status_blocked")
-            if blocked_by and row["status"] not in ("done", "cancelled"):
+            if blocked_by:
                 reasons.append("waiting_on_dependencies")
             return TaskLookupItem(
                 number=number,
                 outcome="found",
                 task=to_task(row),
-                dependencies=dependencies,
+                dependencies=listed,
+                dependencies_truncated=len(dependencies) > MAX_LOOKUP_DEPENDENCIES,
                 blocked_by=blocked_by,
                 blocked_reasons=reasons,
                 links=evidence[:MAX_LOOKUP_LINKS],
