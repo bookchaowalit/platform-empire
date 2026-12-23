@@ -1,0 +1,3132 @@
+doc_type: app-flows
+version: 0.1
+date: '2026-12-24'
+status: ร่างเพื่อพิจารณา
+modules:
+- id: M01
+  name: ตัวตนและ token
+  purpose: ออก ตรวจ และหมุน token ของเจ้าของ บริการ และ agent
+  flows:
+  - id: FL-001
+    name: ตรวจตัวตนของทุกคำขอ API
+    actor: บริการอื่นและ AI agent
+    trigger: 'ส่งคำขอพร้อม Authorization: Bearer'
+    steps:
+    - เลือกกุญแจตามผู้ออก token (หลัก/กุญแจถัดไป, empire-mcp, identity)
+    - ตรวจลายเซ็น RS256 ผู้ออก audience อายุ และ claim ที่ต้องมี (exp iat sub jti ws)
+    - ตรวจกติกา del/obo และ channel
+    - ได้ผู้เรียก (actor, workspace, delegation, scopes) ไว้ตัดสินสิทธิ์ต่อ
+    result: คำขอมีตัวตนที่เชื่อถือได้ หรือถูกปฏิเสธ
+    exceptions:
+    - ไม่มี token หรือ token ไม่ผ่าน → 401 unauthenticated
+    - token จาก MCP (external actor) เรียก route ของ platform → 403 issuer_not_allowed
+    details:
+    - token ที่ไม่มี delegation อายุได้ไม่เกิน 3600 วินาที
+    - token ที่มี delegation อายุได้ถึง 30 วันเมื่อรัน hosted (TASKS_API_JWT_MAX_LIFETIME_SECONDS, เพดาน 30 วัน)
+    - del กับ obo ต้องมาคู่กัน
+    - 'channel ที่รับ: api, mcp, workflow, cli, event'
+    - 'token จาก empire-mcp: อายุไม่เกิน 300 วินาที scope อยู่ใน MCP_SCOPES ไม่มี delegation; จำกัดคู่ subject ได้ด้วย TASKS_API_MCP_SUBJECTS; เชื่อเฉพาะเมื่อตั้งกุญแจ MCP'
+    - 'token จาก identity: อายุไม่เกิน 3600 วินาที ไม่มี del/obo/act; เชื่อเฉพาะเมื่อตั้งทั้ง issuer และกุญแจ'
+    - hosted ปฏิเสธการสตาร์ตถ้าใช้ issuer หรือกุญแจของ dev
+    rules: []
+    data: []
+    screens: []
+    api: []
+    code:
+    - services/tasks/tasks_api/auth.py::TokenVerifier
+    - services/tasks/tasks_api/auth.py::_verify_mcp
+    - services/tasks/tasks_api/auth.py::_verify_identity
+    tests:
+    - tests/test_tasks_api.py::test_bad_tokens_are_rejected
+    - tests/test_hosted_deploy.py::test_tokens_without_delegation_are_capped_at_one_hour_in_every_mode
+    - tests/test_hosted_deploy.py::test_hosted_refuses_the_dev_public_key
+    - tests/test_identity_issuer_trust.py::test_each_issuer_verifies_only_with_its_own_key
+    status: ใช้งานในโค้ด
+  - id: FL-002
+    name: ขอกุญแจสาธารณะ (JWKS)
+    actor: บริการอื่น
+    trigger: เรียกเพื่อนำไปตรวจ token เอง
+    steps:
+    - อ่านกุญแจสาธารณะหลักและกุญแจถัดไป (ถ้าตั้ง)
+    - แปลงเป็น JWK พร้อม kid (RFC 7638)
+    - ส่งชุดกุญแจ
+    result: ผู้เรียกตรวจลายเซ็น token ได้
+    exceptions: []
+    details:
+    - ไม่ต้องยืนยันตัวตน
+    - Cache-Control max-age=300
+    - ไม่มีส่วนของกุญแจส่วนตัว
+    - ไม่อยู่ใน OpenAPI
+    rules: []
+    data: []
+    screens: []
+    api:
+    - GET /.well-known/jwks.json
+    code:
+    - src/empire_platform/jwks.py::register
+    - src/empire_platform/jwks.py::rsa_jwk
+    tests:
+    - tests/test_jwks.py::test_route_serves_the_set_with_cache_headers
+    - tests/test_jwks.py::test_jwk_verifies_a_platform_token_and_holds_no_private_material
+    status: ใช้งานในโค้ด
+  - id: FL-003
+    name: ออก token สำหรับพัฒนาบนเครื่อง
+    actor: ผู้ดูแลระบบ
+    trigger: รัน empire-dev-token
+    steps:
+    - สร้างหรืออ่านคู่กุญแจ dev ใน .runtime/dev-keys (สิทธิ์ 0600)
+    - ใส่ sub, ws และ del/obo/act ตามที่ระบุ
+    - เซ็น token และพิมพ์ออกหน้าจอ
+    result: ได้ token ของผู้ออก empire-platform-dev
+    exceptions:
+    - ขาด --sub หรือ --ws → คำสั่งหยุด
+    details:
+    - --ttl ค่าเริ่มต้น 600 วินาที คำสั่งไม่จำกัดเพดาน แต่ API ปฏิเสธ token ไม่มี delegation ที่เกิน 3600
+    - บริการ hosted ไม่รับผู้ออกนี้
+    - audience crm-api และ crm-income-api ไม่ได้ให้เป็นค่าเริ่มต้น
+    rules: []
+    data: []
+    screens: []
+    api: []
+    code:
+    - src/empire_platform/devtoken.py::main
+    - src/empire_platform/devtoken.py::mint
+    tests: []
+    status: ใช้งานในโค้ด
+  - id: FL-004
+    name: สร้างคู่กุญแจเซ็น token ของจริง
+    actor: ผู้ดูแลระบบ
+    trigger: รัน empire-automations keys --dir
+    steps:
+    - สร้างคู่กุญแจ RSA
+    - เขียนไฟล์ลงโฟลเดอร์ที่ระบุ
+    - พิมพ์เฉพาะ path ของกุญแจสาธารณะ
+    result: มีกุญแจสำหรับออก token; กุญแจสาธารณะนำไปตั้งที่บริการ
+    exceptions:
+    - มีไฟล์อยู่แล้ว → ไม่เขียนทับ ออกรหัส 2
+    details:
+    - กุญแจส่วนตัวสิทธิ์ 0600 ในโฟลเดอร์ 0700
+    - เปลี่ยนกุญแจต้องตั้ง public key ใหม่และออก token ใหม่
+    rules: []
+    data: []
+    screens: []
+    api: []
+    code:
+    - src/empire_platform/devtoken.py::generate_keys
+    - src/empire_platform/automations.py::main
+    tests:
+    - tests/test_hosted_deploy.py::test_key_generation_permissions_and_no_overwrite
+    - tests/test_hosted_deploy.py::test_cli_keys_prints_only_public_path
+    status: ใช้งานในโค้ด
+  - id: FL-005
+    name: เตรียมตัวตนและ delegation ของงานอัตโนมัติ
+    actor: ผู้ดูแลระบบ
+    trigger: รัน empire-automations provision --workspace
+    steps:
+    - อ่านทะเบียน contracts/automations/v1/automations.json
+    - สร้างตัวตนชนิด automation และ delegation จากเจ้าของ workspace ตาม scope ในทะเบียน
+    - เก็บ delegation เดิมถ้า scope ตรงและเหลือเกิน 10 วัน มิฉะนั้นถอนของเดิมแล้วสร้างใหม่
+    - ถ้าให้ --tokens เขียน token ต่อ automation ลงโฟลเดอร์
+    result: งานอัตโนมัติมีสิทธิ์ตามทะเบียน และได้ token ถ้าสั่ง
+    exceptions:
+    - ไม่พบ workspace → ออกรหัส 2
+    - ชื่อใน --only ไม่มีในทะเบียน → ออกรหัส 2
+    - scope เกินสิทธิ์ของเจ้าของ → รันทั้งชุดจะข้ามตัวนั้น; ถ้าใช้ --only จะล้ม
+    details:
+    - delegation อายุ 30 วัน (delegation_days)
+    - token ค่าเริ่มต้น 1 ชั่วโมง (--ttl-days) ไม่เกินวันหมดอายุของ delegation และอย่างน้อย 60 วินาที
+    - ทะเบียนมี 52 automation
+    - test บังคับว่าไม่มี automation ใดถือ tasks.task:delete
+    - ถอน delegation แล้วมีผลกับคำขอถัดไปทันที
+    rules: []
+    data:
+    - platform.identities (เขียน)
+    - platform.memberships (เขียน)
+    - platform.delegations (เขียน)
+    screens: []
+    api: []
+    code:
+    - src/empire_platform/automations.py::provision
+    - src/empire_platform/automations.py::main
+    - src/empire_platform/automations.py::token_ttl
+    tests:
+    - tests/test_automations.py::test_provisioning_is_idempotent_and_follows_scope_changes
+    - tests/test_automations.py::test_each_automation_can_do_exactly_its_scopes
+    - tests/test_automations.py::test_full_provision_skips_a_publisher_the_owner_cannot_grant_yet
+    - tests/test_automations.py::test_provision_only_touches_the_named_automations
+    - tests/test_automations.py::test_no_automation_can_delete
+    status: ใช้งานในโค้ด
+  - id: FL-006
+    name: ออก token ของเจ้าของใช้ชั่วคราว
+    actor: เจ้าของ
+    trigger: รัน empire-automations owner-token
+    steps:
+    - หา workspace และเจ้าของ
+    - เซ็น token ไม่มี delegation
+    - เขียนไฟล์ <name>.jwt ลงโฟลเดอร์ที่ระบุ
+    result: ได้ token ของเจ้าของไว้ใช้สั้น ๆ
+    exceptions:
+    - --ttl-days เกิน 1 ชั่วโมง → ออกรหัส 2
+    - ไม่พบ workspace → ออกรหัส 2
+    details:
+    - สูงสุด 3600 วินาที
+    - งานประจำของ CLI ควรใช้ token owner-cli ที่มี delegation จาก provision เพื่อถอนได้
+    rules: []
+    data:
+    - platform.workspaces (อ่าน)
+    screens: []
+    api: []
+    code:
+    - src/empire_platform/automations.py::main
+    - src/empire_platform/automations.py::write_token
+    tests:
+    - tests/test_hosted_deploy.py::test_default_ttl_is_one_hour
+    - tests/test_hosted_deploy.py::test_owner_cli_is_a_registered_automation
+    status: ใช้งานในโค้ด
+  - id: FL-007
+    name: หมุน token จากเครื่องผู้ดูแล
+    actor: ผู้ดูแลระบบ
+    trigger: รัน empire-token-rotate เอง (ทางสำรอง)
+    steps:
+    - หา automation ที่ token ในเครื่องหรือที่ deploy แล้วใกล้หมดอายุหรือหายไป
+    - provision และออก token ใหม่เฉพาะตัวที่ถึงกำหนด
+    - ส่งค่าเข้า Railway/Vercel ทาง stdin ตาม deployments.json
+    - สั่ง deploy Vercel ครั้งเดียวต่อโปรเจกต์ แล้วพิมพ์ผลเป็น JSON ทีละบรรทัด
+    result: สำเนา token ทุกที่เป็นของใหม่
+    exceptions:
+    - ส่งค่าหรือ deploy ไม่สำเร็จ → ออกรหัส 1
+    - ออก token ไม่ได้บางตัว → ตัวอื่นยังทำต่อ
+    details:
+    - ถึงกำหนดเมื่อเหลือไม่เกิน rotate_within_days (10 วัน)
+    - token อายุใหม่ 30 วัน (--ttl-days)
+    - มี --dry-run, --force, --only
+    - ข้ามปลายทาง Cloudflare, Infisical และปลายทาง Railway ที่ระบุโปรเจกต์ (ให้รอบ hosted ทำ)
+    - ไม่พิมพ์ค่า token
+    rules: []
+    data:
+    - platform.delegations (เขียน)
+    screens: []
+    api: []
+    code:
+    - src/empire_platform/rotate.py::main
+    - src/empire_platform/rotate.py::rotate
+    - src/empire_platform/rotate.py::due_automations
+    - src/empire_platform/rotate.py::local_due
+    tests:
+    - tests/test_rotate.py::test_rotation_mints_then_pushes_every_target_and_deploys_vercel_once
+    - tests/test_rotate.py::test_dry_run_mints_and_pushes_nothing
+    - tests/test_rotate.py::test_failed_push_is_counted
+    - tests/test_rotate.py::test_local_tokens_are_renewed_but_short_lived_ones_are_not
+    status: ใช้งานในโค้ด
+  - id: FL-008
+    name: หมุน token อัตโนมัติทุกสัปดาห์
+    actor: ระบบตั้งเวลา
+    trigger: Railway cron token-rotate (30 19 * * 0 UTC = จันทร์ 02:30 เวลาไทย)
+    steps:
+    - ตรวจว่าใช้กุญแจและบัญชีผู้ให้บริการได้ (preflight)
+    - อ่านสำเนา token ทุกปลายทางและสถานะ delegation
+    - ออก token ใหม่ทีละ automation เฉพาะที่ส่งได้ครบทุกปลายทาง
+    - ส่งเข้า Railway, Vercel, Cloudflare, Infisical แล้ว redeploy Vercel
+    - ส่ง heartbeat token-rotate
+    result: token ของบริการต่ออายุก่อนหมด
+    exceptions:
+    - ไม่มีกุญแจเซ็น (EMPIRE_SIGNING_PRIVATE_KEY_PEM) → หยุดทันที
+    - ปลายทางใดใช้ไม่ได้ → ไม่ออก token ใหม่ให้ automation นั้น (ของเดิมยังใช้ได้) และออกรหัส 1
+    - ส่งหรือ redeploy ล้ม → ออกรหัส 1
+    details:
+    - 'ถึงกำหนดเมื่อ: ไม่มี/ใกล้หมดใน 10 วัน/อ่านไม่ได้/เป็นของ delegation เก่า/scope เปลี่ยน; ปลายทาง Cloudflare อ่านกลับไม่ได้จึงหมุนทุกรอบ'
+    - EMPIRE_ROTATE_DRY_RUN=1 ดูอย่างเดียว, EMPIRE_ROTATE_FORCE=1 หมุนทั้งหมด
+    - อายุใหม่ 30 วัน workspace ค่าเริ่มต้น owner
+    - รอ Vercel redeploy สูงสุด 900 วินาที (เช็กทุก 10 วินาที)
+    - preflight เขียนค่า canary ลง Infisical จริง (ไม่ทำตอน dry run)
+    rules: []
+    data:
+    - platform.delegations (เขียน)
+    screens: []
+    api: []
+    code:
+    - src/empire_platform/hosted_rotate.py::main
+    - src/empire_platform/hosted_rotate.py::run
+    - src/empire_platform/hosted_rotate.py::due_hosted
+    - src/empire_platform/hosted_rotate.py::preflight
+    - src/empire_platform/hosted_rotate.py::provision_mint
+    tests:
+    - tests/test_hosted_rotate.py::test_run_pushes_every_provider_and_never_prints_a_token
+    - tests/test_hosted_rotate.py::test_dry_run_mints_nothing
+    - tests/test_hosted_rotate.py::test_only_fully_deliverable_automations_are_minted
+    - tests/test_hosted_rotate.py::test_delegations_decide_before_the_copies
+    - tests/test_hosted_rotate.py::test_tokens_never_outlive_their_delegation
+    status: ใช้งานในโค้ด
+  - id: FL-009
+    name: แลก token หลักเป็น token เฉพาะปลายทาง
+    actor: บริการอื่น
+    trigger: เรียก TokenExchanger (ต้นแบบในเครื่อง)
+    steps:
+    - ตรวจ token ต้นทาง (audience empire-mcp)
+    - ตัด scope ให้แคบลงตามปลายทาง
+    - ออก token ใหม่อายุสั้น คง delegation และ act
+    result: ได้ token ที่ใช้ได้เฉพาะปลายทางนั้น
+    exceptions:
+    - ปลายทางแลกไม่ได้ / token ต้นทางผิด / ไม่เหลือ scope → ExchangeRefused
+    details:
+    - อายุ 300 วินาที และไม่เกินอายุ token ต้นทาง
+    - scope แคบลงได้อย่างเดียว
+    - เป็นต้นแบบ ไม่มี endpoint หรือบริการที่ deploy เรียกใช้
+    rules: []
+    data: []
+    screens: []
+    api: []
+    code:
+    - src/empire_platform/token_exchange.py::TokenExchanger
+    - src/empire_platform/token_exchange.py::exchange
+    tests:
+    - tests/test_token_exchange.py::test_scopes_only_narrow
+    - tests/test_token_exchange.py::test_exchanged_token_works_only_for_its_audience
+    - tests/test_token_exchange.py::test_exchange_refuses_bad_input
+    status: ปิดไว้ / รอเงื่อนไข
+- id: M02
+  name: สิทธิ์และการบันทึกการกระทำ
+  purpose: จุดตัดสินสิทธิ์กลาง execution และ audit ที่บริการอื่นใช้ร่วม
+  flows:
+  - id: FL-010
+    name: ถามว่าทำการนี้ได้ไหม
+    actor: บริการอื่น
+    trigger: บริการ (cell) ถามก่อนทำงาน
+    steps:
+    - ตรวจ token audience platform-api
+    - ตรวจว่า scope ของ token มี action นั้น
+    - เรียก platform.authorize แบบไม่ล็อก
+    - บันทึกคำตัดสิน แล้วตอบ allow, deny หรือ require_approval พร้อม decision_id
+    result: บริการได้คำตอบว่าทำได้หรือไม่
+    exceptions:
+    - ไม่มี token หรือ token ไม่ผ่าน → 401 unauthenticated
+    - scope ไม่มี action → 403 scope_insufficient
+    - คำขอรูปแบบผิด → 422
+    - ต่อฐานข้อมูลไม่ได้ → 503 unavailable
+    details:
+    - คำตัดสิน deny ตอบ 200
+    - action ต้องเป็น service.entity:(read|write|delete|approve|admin); resource_type 1-64, resource_id 1-200
+    - 'เหตุผลจากฐานข้อมูล: allowed, allowed_with_approval, no_permission, delegation_invalid, workspace_mismatch, resource_not_found, invalid_request, approval_required, approval_rejected'
+    - ปฏิเสธเป็นค่าเริ่มต้น; delegation ตรวจสิทธิ์ปัจจุบันของผู้มอบทุกครั้ง
+    rules: []
+    data:
+    - platform.memberships (อ่าน)
+    - platform.delegations (อ่าน)
+    - platform.policies (อ่าน)
+    - platform.approvals (อ่าน)
+    - platform.authorization_decisions (เขียน)
+    screens: []
+    api:
+    - POST /v1/authz/decide
+    code:
+    - services/platform/platform_api/routes.py::decide
+    - services/platform/platform_api/routes.py::scoped
+    - packages/authz/empire_authz/__init__.py::authorize
+    tests:
+    - tests/test_platform_http.py::test_decide_allows_the_owner_and_records_it
+    - tests/test_platform_http.py::test_decide_denies_a_member_without_the_permission
+    - tests/test_platform_http.py::test_token_without_the_platform_audience_is_refused
+    - tests/test_authz.py::test_conformance
+    - tests/test_authz.py::test_every_decision_is_recorded_in_its_workspace
+    status: ใช้งานในโค้ด
+  - id: FL-011
+    name: เริ่ม execution ก่อนเขียนข้อมูล
+    actor: บริการอื่น
+    trigger: บริการที่มีฐานข้อมูลของตัวเองจะเริ่มเขียน
+    steps:
+    - ตรวจ scope ของทุกสิทธิ์ที่ขอ (action และ also)
+    - ผูก execution กับบริการ สิทธิ์ ทรัพยากร และผู้มอบ
+    - ถ้า idempotency_key เคยใช้กับคำขอเดียวกัน ตอบของเดิม (ตรวจสิทธิ์ซ้ำ)
+    - ตรวจสิทธิ์ทุกตัวแบบล็อกแถว
+    - ตอบ execution_id สถานะ running
+    result: มี execution ที่ปิดได้เฉพาะการกระทำที่ขอไว้ (201)
+    exceptions:
+    - ไม่มี token หรือ token ไม่ผ่าน → 401 unauthenticated
+    - action ลงท้าย :read → 422 reads_use_decide
+    - also ผิดบริการหรือผิดรูป → 422 bad_permission
+    - ไม่มีสิทธิ์ → 403 และบันทึกคำตัดสิน; ต้องอนุมัติ → 409
+    - idempotency_key เดิมแต่คำขอต่าง → 409 idempotency_conflict
+    - ฐานข้อมูลปฏิเสธการมอบสิทธิ์ → deny delegation_invalid
+    - ข้อมูลผิดข้อจำกัด → 422 invalid_request
+    details:
+    - also สูงสุด 4 สิทธิ์
+    - idempotency_key 8-200 ตัว แยกตามบริการและผู้ทำ
+    - correlation_id รูปแบบ [A-Za-z0-9._:-] ยาว 8-128
+    - ตอบซ้ำมี replayed=true และสถานะที่เก็บไว้
+    - 'ฐานข้อมูล: platform.begin_cell_execution ใน services/platform/migrations/0006_cell_executions.sql'
+    rules: []
+    data:
+    - platform.executions (เขียน)
+    - platform.cell_executions (อ่าน/เขียน)
+    - platform.authorization_decisions (เขียน)
+    - platform.approvals (เขียน)
+    screens: []
+    api:
+    - POST /v1/executions
+    code:
+    - services/platform/platform_api/routes.py::begin
+    tests:
+    - tests/test_platform_http.py::test_write_execution_lifecycle_records_audit
+    - tests/test_platform_http.py::test_idempotency_key_replays_only_the_same_operation
+    - tests/test_platform_http.py::test_denied_write_starts_no_execution
+    - tests/test_platform_http.py::test_read_delegation_cannot_start_or_replay_a_write
+    - tests/test_platform_http.py::test_every_permission_of_an_operation_is_enforced_at_begin
+    - tests/test_platform_http.py::test_bad_execution_input_is_a_client_error
+    status: ใช้งานในโค้ด
+  - id: FL-012
+    name: ปิด execution และลง audit
+    actor: บริการอื่น
+    trigger: บริการเขียนข้อมูลของตัวเองเสร็จหรือล้มเหลว
+    steps:
+    - ส่ง status succeeded หรือ failed พร้อมรายละเอียดการกระทำ
+    - ตรวจว่าเป็นผู้ทำคนเดิมและใช้ delegation เดิม
+    - ตรวจว่า action และทรัพยากรตรงกับที่ผูกไว้
+    - ถ้าสำเร็จ เขียน audit แล้วปิด execution
+    result: execution จบ และมี audit เมื่อสำเร็จ
+    exceptions:
+    - ไม่มี token หรือ token ไม่ผ่าน → 401 unauthenticated
+    - ไม่พบ หรือไม่ใช่ผู้ทำ/อำนาจเดิม → 404 not_found
+    - action ไม่ตรงกับที่ผูกไว้ → 409 operation_mismatch
+    - เคยปิดแล้ว → ตอบสถานะเดิม replayed=true
+    details:
+    - action ต้องเป็น service.entity.verb ของ entity ที่ได้สิทธิ์
+    - deleted ต้องมีสิทธิ์ :delete; approved/rejected ต้องมี :approve
+    - before_hash/after_hash เป็น hex 64 ตัว
+    - 'ฐานข้อมูลคนละตัว จึงไม่เป็น atomic: ถ้าเรียกปิดหาย execution ค้าง running'
+    - 'ฐานข้อมูล: platform.finish_cell_execution ใน services/platform/migrations/0006_cell_executions.sql'
+    rules: []
+    data:
+    - platform.executions (เขียน)
+    - platform.cell_executions (อ่าน)
+    - platform.audit_events (เขียน)
+    screens: []
+    api:
+    - POST /v1/executions/{execution_id}/finish
+    code:
+    - services/platform/platform_api/routes.py::finish
+    tests:
+    - tests/test_platform_http.py::test_finish_audits_only_the_bound_operation
+    - tests/test_platform_http.py::test_audit_names_exactly_the_bound_resource_and_an_allowed_verb
+    - tests/test_platform_http.py::test_finish_needs_the_authority_the_execution_started_with
+    - tests/test_platform_http.py::test_only_the_executing_actor_can_finish
+    - tests/test_platform_http.py::test_audit_entity_must_match_the_permission
+    status: ใช้งานในโค้ด
+  - id: FL-013
+    name: ดู execution ที่ค้าง
+    actor: ผู้ดูแลระบบ
+    trigger: รัน empire-cells reconcile --cell (ไม่ใส่ --execution)
+    steps:
+    - หา workspace
+    - อ่าน execution ของ cell ที่ running เกิน 15 นาที
+    - พิมพ์ id เวลาเริ่ม สิทธิ์ และทรัพยากร
+    result: รู้ว่ามีรายการไหนต้องตรวจในฐานข้อมูลของ cell
+    exceptions:
+    - ไม่พบ workspace → ออกรหัส 2
+    details:
+    - --workspace ค่าเริ่มต้น owner
+    - --cell เลือกได้จาก CELL_OWNERS
+    rules: []
+    data:
+    - platform.cell_executions (อ่าน)
+    - platform.executions (อ่าน)
+    screens: []
+    api: []
+    code:
+    - src/empire_platform/cells.py::stuck
+    - src/empire_platform/cells.py::main
+    tests:
+    - tests/test_cells_reconcile.py::test_recent_executions_are_not_listed_or_closed
+    status: ใช้งานในโค้ด
+  - id: FL-014
+    name: ปิด execution ที่ค้างด้วยมือ
+    actor: ผู้ดูแลระบบ
+    trigger: รัน empire-cells reconcile พร้อม --execution และ --fail หรือ --succeed --action
+    steps:
+    - ผู้ดูแลเช็กฐานข้อมูลของ cell ก่อนว่า commit แล้วหรือยัง
+    - อ่านผู้ทำและอำนาจจากที่ผูกไว้ ไม่รับจากผู้สั่ง
+    - ปิดเป็น failed หรือ succeeded พร้อม action
+    - เขียน audit เพิ่มว่าเป็นการ reconcile
+    result: execution ที่ค้างถูกปิดพร้อมหลักฐาน
+    exceptions:
+    - อายุไม่ถึง 15 นาที → too_recent
+    - action ไม่ตรง → mismatch
+    - ต่าง workspace หรือ cell → not_found
+    - ปิดแล้ว → ตอบสถานะเดิม
+    - ผลที่ไม่ใช่ finished → ออกรหัส 1
+    - ใส่ตัวเลือกไม่ครบคู่ → คำสั่งหยุด
+    details:
+    - ปิดสำเร็จแบบนี้ไม่มี row hash
+    - audit reconcile ไม่บอกว่าใครรัน
+    - 'ฐานข้อมูล: platform.reconcile_cell_execution ใน services/platform/migrations/0007_reconcile_cell_executions.sql'
+    rules: []
+    data:
+    - platform.executions (เขียน)
+    - platform.audit_events (เขียน)
+    screens: []
+    api: []
+    code:
+    - src/empire_platform/cells.py::reconcile
+    - src/empire_platform/cells.py::main
+    tests:
+    - tests/test_cells_reconcile.py::test_success_audits_only_the_bound_operation
+    - tests/test_cells_reconcile.py::test_failure_records_only_the_reconciliation
+    - tests/test_cells_reconcile.py::test_other_workspace_or_cell_cannot_close_it
+    - tests/test_cells_reconcile.py::test_cli_refuses_incomplete_reconcile_arguments
+    status: ใช้งานในโค้ด
+  - id: FL-015
+    name: เพิ่มสิทธิ์ของ cell ให้เจ้าของ workspace
+    actor: ผู้ดูแลระบบ
+    trigger: รัน empire-cells grant --workspace --cell
+    steps:
+    - หา workspace และ role owner
+    - เทียบสิทธิ์ของ cell กับที่มี
+    - เพิ่มเฉพาะที่ขาด (หรือ --dry-run ดูอย่างเดียว)
+    - พิมพ์รายการที่เพิ่ม
+    result: เจ้าของถือสิทธิ์ของ cell นั้น และมอบต่อให้ automation ได้
+    exceptions:
+    - ไม่พบ workspace → ออกรหัส 2
+    - ไม่มี role owner → คำสั่งหยุด
+    details:
+    - รันซ้ำไม่เพิ่มซ้ำ
+    - ต้องทำก่อน provision automation ที่ใช้สิทธิ์ของ cell ใหม่
+    rules: []
+    data:
+    - platform.role_permissions (อ่าน/เขียน)
+    screens: []
+    api: []
+    code:
+    - src/empire_platform/cells.py::grant
+    - src/empire_platform/cells.py::main
+    tests: []
+    status: ใช้งานในโค้ด
+  - id: FL-016
+    name: เทียบคำตัดสินสิทธิ์กับ identity service (shadow)
+    actor: ระบบ
+    trigger: มีคำขอ decide ขณะตั้ง IDENTITY_SHADOW_URL
+    steps:
+    - ตอบผู้เรียกด้วยคำตัดสินของตัวเองก่อน
+    - ใส่คำขอเข้าคิวของ thread เบื้องหลัง
+    - ถาม identity service ด้วยคำขอเดียวกัน
+    - เทียบคำตัดสินและเหตุผล แล้วนับผลรายวัน
+    result: มีตัวเลขว่าสองระบบตัดสินตรงกันไหม โดยคำตอบจริงไม่เปลี่ยน
+    exceptions:
+    - identity ตอบไม่ใช่ 200 → shadow_error
+    - ต่อไม่ได้หรือหมดเวลา → unreachable
+    - คิวเต็ม → dropped
+    - เขียนตัวนับไม่ได้ → write_failed แล้วลองใหม่
+    details:
+    - คิว 256 รายการ, timeout 2 วินาที (ต่อ 1 วินาที)
+    - URL ต้อง https หรือ localhost; mirror key ยาวอย่างน้อย 32 ตัว
+    - เก็บแค่วัน ผลลัพธ์ และจำนวน (ย้อนหลังได้ไม่เกิน 7 วัน)
+    - log เฉพาะ action กับคำตัดสิน ไม่มี token หรือทรัพยากร
+    - ปิดอยู่จนกว่าจะตั้ง URL
+    rules: []
+    data:
+    - platform.identity_shadow_daily (เขียน)
+    screens: []
+    api: []
+    code:
+    - services/platform/platform_api/identity_shadow.py::IdentityShadow
+    - services/platform/platform_api/identity_shadow.py::shadow_url
+    - services/platform/platform_api/identity_shadow.py::mirror_key
+    tests:
+    - tests/test_identity_shadow.py::test_mirror_logs_a_match_without_token_or_resource
+    - tests/test_identity_shadow.py::test_mirror_logs_differences
+    - tests/test_identity_shadow.py::test_queued_mirror_drops_instead_of_blocking
+    - tests/test_identity_gate.py::test_mirror_counts_every_outcome
+    status: ปิดไว้ / รอเงื่อนไข
+  - id: FL-017
+    name: บันทึกเหตุผิดปกติด้านสิทธิ์
+    actor: ผู้ดูแลระบบ
+    trigger: รัน SQL platform.record_identity_shadow('incident') ในนาม migrator
+    steps:
+    - เจอปัญหา auth/authz
+    - เรียกฟังก์ชันในฐานข้อมูล
+    - ตัวนับของวันนี้ (UTC) เพิ่มขึ้น
+    result: การนับวันสะอาดของ identity gate เริ่มใหม่
+    exceptions:
+    - บทบาทบริการเรียกไม่ได้ (ไม่ได้ GRANT)
+    details:
+    - ไม่มีคำสั่ง CLI สำหรับขั้นนี้
+    - 'ฐานข้อมูล: platform.record_identity_shadow ใน services/platform/migrations/0013_identity_shadow_daily.sql'
+    rules: []
+    data:
+    - platform.identity_shadow_daily (เขียน)
+    screens: []
+    api: []
+    code: []
+    tests: []
+    status: ใช้งานในโค้ด
+- id: M03
+  name: Workspace และสมาชิก
+  purpose: สมัคร เชิญ จัดสมาชิก และติดตั้ง service client ผ่านฟังก์ชันฐานข้อมูลที่ platform-identity เรียก
+  flows:
+  - id: FL-018
+    name: สมัครสร้าง workspace
+    actor: บริการอื่น
+    trigger: ผู้ใช้ใหม่สมัครผ่าน platform-identity
+    steps:
+    - ล็อกตาม subject กันสมัครพร้อมกัน
+    - ถ้าเคยสมัครสินค้านี้แล้ว ตอบ workspace เดิม
+    - สร้างตัวตนคน workspace สมาชิก และ role ตามแม่แบบ
+    - ให้ผู้สมัครเป็น owner และติดตั้ง service client ที่มากับสินค้า
+    - บันทึก signup, audit และเพิ่มสิทธิ์ catalog พร้อมค่าเริ่มต้น
+    result: ได้ workspace ใหม่ (created=true) หรือของเดิม (created=false)
+    exceptions:
+    - บัญชีถูกปิด → invalid_grant
+    - มี workspace ครบจำนวนที่กำหนด → workspace_limit
+    - slug ซ้ำ → slug_taken
+    - role หรือคำขอผิด → invalid_roles / invalid_request
+    details:
+    - route HTTP อยู่ใน repo platform-identity; repo นี้มีฟังก์ชันฐานข้อมูลและสิทธิ์ (บทบาท identity_api เรียกได้ ไม่มีสิทธิ์เขียนตารางตรง)
+    - กันซ้ำด้วย HMAC ของ subject (กุญแจปัจจุบันและก่อนหน้า) หรือ identity เดิม
+    - ชื่อและชื่อแสดงตัดที่ 200 ตัว
+    - เพดานจำนวน workspace ผู้เรียกส่งมา (p_max_owned)
+    - 'ฐานข้อมูล: platform.tenancy_signup ใน services/platform/migrations/0010_signup_identity.sql'
+    rules: []
+    data:
+    - platform.identities (เขียน)
+    - platform.workspaces (เขียน)
+    - platform.memberships (เขียน)
+    - platform.roles (เขียน)
+    - platform.signups (อ่าน/เขียน)
+    - platform.audit_events (เขียน)
+    screens: []
+    api: []
+    code: []
+    tests:
+    - tests/test_tenancy.py::test_signup_creates_workspace
+    - tests/test_tenancy.py::test_signup_replay_returns_existing
+    - tests/test_tenancy.py::test_signup_conflicts_and_limits
+    - tests/test_tenancy.py::test_concurrent_signups_same_slug_one_wins
+    - tests/test_tenancy.py::test_disabled_identity_cannot_sign_up
+    - tests/test_tenancy.py::test_signup_replay_survives_dropping_the_previous_key
+    status: ใช้งานในโค้ด
+  - id: FL-019
+    name: ดู workspace ของฉัน
+    actor: บริการอื่น
+    trigger: identity ขอรายการหลังผู้ใช้เข้าสู่ระบบ
+    steps:
+    - หาตัวตนจาก subject
+    - รวม workspace ที่เป็นสมาชิก active
+    - คืนชื่อ สินค้า สถานะ และ role
+    result: รายการ workspace ของผู้ใช้
+    exceptions:
+    - ตัวตนถูกปิดหรือไม่มี → รายการว่าง
+    details:
+    - route HTTP อยู่ใน repo platform-identity; repo นี้มีฟังก์ชันฐานข้อมูลและสิทธิ์ (บทบาท identity_api เรียกได้ ไม่มีสิทธิ์เขียนตารางตรง)
+    - รวม workspace สถานะ active และ suspended ไม่รวม closed
+    - 'ฐานข้อมูล: platform.tenancy_my_workspaces ใน services/platform/migrations/0009_tenancy.sql'
+    rules: []
+    data:
+    - platform.memberships (อ่าน)
+    - platform.workspaces (อ่าน)
+    screens: []
+    api: []
+    code: []
+    tests:
+    - tests/test_tenancy.py::test_list_my_workspaces
+    status: ใช้งานในโค้ด
+  - id: FL-020
+    name: เชิญสมาชิก
+    actor: บริการอื่น
+    trigger: ผู้ดูแล workspace เชิญคนใหม่
+    steps:
+    - ตรวจ identity.member:admin
+    - ตรวจ role ที่จะให้ และว่าผู้เชิญถือสิทธิ์นั้นครบ
+    - เก็บ HMAC ของอีเมลและรหัสเชิญ กับคำใบ้สั้น
+    - บันทึก audit member.invited
+    result: มีคำเชิญสถานะ open พร้อมวันหมดอายุ
+    exceptions:
+    - ผู้เรียกไม่มี identity.member:admin หรือ workspace ใช้ไม่ได้ → forbidden
+    - role เป็น owner, installation:* หรือไม่มี → invalid_role
+    - ให้สิทธิ์เกินที่ตัวเองมี → insufficient_privilege
+    details:
+    - route HTTP อยู่ใน repo platform-identity; repo นี้มีฟังก์ชันฐานข้อมูลและสิทธิ์ (บทบาท identity_api เรียกได้ ไม่มีสิทธิ์เขียนตารางตรง)
+    - อายุคำเชิญตามวินาทีที่ identity ส่งมา
+    - ไม่เก็บอีเมลหรือรหัสจริง; คำใบ้ไม่เกิน 16 ตัว
+    - ฟังก์ชันนี้ไม่ได้ส่งอีเมล
+    - 'ฐานข้อมูล: platform.tenancy_invite ใน services/platform/migrations/0009_tenancy.sql'
+    rules: []
+    data:
+    - platform.invitations (เขียน)
+    - platform.audit_events (เขียน)
+    screens: []
+    api: []
+    code: []
+    tests:
+    - tests/test_tenancy.py::test_invitation_create_and_list
+    - tests/test_tenancy.py::test_member_without_admin_cannot_invite
+    - tests/test_tenancy.py::test_admin_cannot_grant_a_role_beyond_its_own_permissions
+    status: ใช้งานในโค้ด
+  - id: FL-021
+    name: ดูคำเชิญที่ยังเปิด
+    actor: บริการอื่น
+    trigger: ผู้ดูแลเปิดรายการคำเชิญ
+    steps:
+    - ตรวจ identity.member:admin
+    - อ่านคำเชิญ open ที่ยังไม่หมดอายุ
+    - คืน role คำใบ้อีเมล และวันหมดอายุ
+    result: รายการคำเชิญที่ยังใช้ได้
+    exceptions:
+    - ผู้เรียกไม่มี identity.member:admin หรือ workspace ใช้ไม่ได้ → forbidden
+    details:
+    - route HTTP อยู่ใน repo platform-identity; repo นี้มีฟังก์ชันฐานข้อมูลและสิทธิ์ (บทบาท identity_api เรียกได้ ไม่มีสิทธิ์เขียนตารางตรง)
+    - 'ฐานข้อมูล: platform.tenancy_list_invitations ใน services/platform/migrations/0009_tenancy.sql'
+    rules: []
+    data:
+    - platform.invitations (อ่าน)
+    screens: []
+    api: []
+    code: []
+    tests:
+    - tests/test_tenancy.py::test_invitation_create_and_list
+    status: ใช้งานในโค้ด
+  - id: FL-022
+    name: ยกเลิกคำเชิญ
+    actor: บริการอื่น
+    trigger: ผู้ดูแลยกเลิกคำเชิญ
+    steps:
+    - ตรวจ identity.member:admin
+    - เปลี่ยนคำเชิญ open เป็น revoked
+    - บันทึก audit
+    result: คำเชิญใช้ต่อไม่ได้
+    exceptions:
+    - ผู้เรียกไม่มี identity.member:admin หรือ workspace ใช้ไม่ได้ → forbidden
+    - ไม่พบหรือไม่ได้ open → not_found
+    details:
+    - route HTTP อยู่ใน repo platform-identity; repo นี้มีฟังก์ชันฐานข้อมูลและสิทธิ์ (บทบาท identity_api เรียกได้ ไม่มีสิทธิ์เขียนตารางตรง)
+    - 'ฐานข้อมูล: platform.tenancy_revoke_invitation ใน services/platform/migrations/0009_tenancy.sql'
+    rules: []
+    data:
+    - platform.invitations (เขียน)
+    - platform.audit_events (เขียน)
+    screens: []
+    api: []
+    code: []
+    tests:
+    - tests/test_tenancy.py::test_revoke_invitation
+    status: ใช้งานในโค้ด
+  - id: FL-023
+    name: ตอบรับคำเชิญ
+    actor: บริการอื่น
+    trigger: ผู้ถูกเชิญเข้าสู่ระบบพร้อมรหัสเชิญ
+    steps:
+    - จับคู่ HMAC ของรหัสและอีเมล
+    - เปลี่ยนคำเชิญเป็น accepted ได้ครั้งเดียว
+    - สร้างตัวตนถ้ายังไม่มี
+    - เพิ่มเป็นสมาชิกพร้อม role และบันทึก audit
+    result: ผู้ถูกเชิญเป็นสมาชิก workspace
+    exceptions:
+    - รหัส/อีเมลไม่ตรง หมดอายุ ใช้แล้ว workspace ไม่ active หรือบัญชีถูกปิด → invalid_grant
+    details:
+    - route HTTP อยู่ใน repo platform-identity; repo นี้มีฟังก์ชันฐานข้อมูลและสิทธิ์ (บทบาท identity_api เรียกได้ ไม่มีสิทธิ์เขียนตารางตรง)
+    - รองรับกุญแจ HMAC ก่อนหน้าช่วงเปลี่ยนกุญแจ
+    - ถ้าเป็นสมาชิกอยู่แล้ว ไม่เปลี่ยน role
+    - 'ฐานข้อมูล: platform.tenancy_accept ใน services/platform/migrations/0009_tenancy.sql'
+    rules: []
+    data:
+    - platform.invitations (เขียน)
+    - platform.identities (เขียน)
+    - platform.memberships (เขียน)
+    screens: []
+    api: []
+    code: []
+    tests:
+    - tests/test_tenancy.py::test_accept_invitation_once
+    - tests/test_tenancy.py::test_concurrent_accepts_give_one_success
+    - tests/test_tenancy.py::test_expired_or_inactive_workspace_invitation_refused
+    - tests/test_tenancy.py::test_invitation_to_existing_member_is_noop
+    status: ใช้งานในโค้ด
+  - id: FL-024
+    name: ดูรายชื่อสมาชิก
+    actor: บริการอื่น
+    trigger: เปิดหน้าสมาชิกของ workspace
+    steps:
+    - ตรวจ identity.member:read
+    - อ่านสมาชิกทุกคนและ role
+    - คืนชื่อ ชนิด สถานะ role
+    result: รายการสมาชิก
+    exceptions:
+    - ไม่มีสิทธิ์ → forbidden
+    details:
+    - route HTTP อยู่ใน repo platform-identity; repo นี้มีฟังก์ชันฐานข้อมูลและสิทธิ์ (บทบาท identity_api เรียกได้ ไม่มีสิทธิ์เขียนตารางตรง)
+    - 'ฐานข้อมูล: platform.tenancy_list_members ใน services/platform/migrations/0009_tenancy.sql'
+    rules: []
+    data:
+    - platform.memberships (อ่าน)
+    - platform.identities (อ่าน)
+    screens: []
+    api: []
+    code: []
+    tests:
+    - tests/test_tenancy.py::test_members_list_patch_delete
+    status: ใช้งานในโค้ด
+  - id: FL-025
+    name: แก้ role หรือระงับสมาชิก
+    actor: บริการอื่น
+    trigger: ผู้ดูแลเปลี่ยน role หรือสถานะสมาชิก
+    steps:
+    - ตรวจ identity.member:admin และล็อกเรื่อง owner ของ workspace
+    - ตรวจว่าผู้สั่งถือสิทธิ์ครบเท่าที่เป้าหมายมี
+    - แทนที่ role และ/หรือตั้งสถานะ active/suspended
+    - ตรวจว่ายังเหลือ owner ที่เป็นคนและ active
+    - บันทึก audit member.updated
+    result: สมาชิกมี role/สถานะใหม่
+    exceptions:
+    - ผู้เรียกไม่มี identity.member:admin หรือ workspace ใช้ไม่ได้ → forbidden
+    - ไม่พบสมาชิก → not_found
+    - เป็น service_account → installation_fixed
+    - สถานะหรือ role ผิด → invalid_status / invalid_role
+    - คนไม่ใช่ owner แตะ owner → forbidden
+    - ให้หรือแตะสิทธิ์เกินตัวเอง → insufficient_privilege
+    - ไม่เหลือ owner → last_owner
+    details:
+    - route HTTP อยู่ใน repo platform-identity; repo นี้มีฟังก์ชันฐานข้อมูลและสิทธิ์ (บทบาท identity_api เรียกได้ ไม่มีสิทธิ์เขียนตารางตรง)
+    - owner ที่ถูกระงับยังได้รับการป้องกันเหมือน owner
+    - 'ฐานข้อมูล: platform.tenancy_set_member ใน services/platform/migrations/0009_tenancy.sql'
+    rules: []
+    data:
+    - platform.membership_roles (เขียน)
+    - platform.memberships (เขียน)
+    - platform.audit_events (เขียน)
+    screens: []
+    api: []
+    code: []
+    tests:
+    - tests/test_tenancy.py::test_owner_rules
+    - tests/test_tenancy.py::test_concurrent_demotion_leaves_an_owner
+    - tests/test_tenancy.py::test_admin_cannot_manage_a_member_holding_more_than_it
+    status: ใช้งานในโค้ด
+  - id: FL-026
+    name: นำสมาชิกออก
+    actor: บริการอื่น
+    trigger: ผู้ดูแลลบสมาชิก (รวมถอนตัวเอง)
+    steps:
+    - ตรวจ identity.member:admin และล็อกเรื่อง owner
+    - ตรวจสิทธิ์เทียบกับเป้าหมาย
+    - บันทึก audit member.removed
+    - ลบ role และสมาชิกภาพ แล้วตรวจว่ายังมี owner
+    result: คนนั้นไม่เป็นสมาชิกแล้ว
+    exceptions:
+    - ผู้เรียกไม่มี identity.member:admin หรือ workspace ใช้ไม่ได้ → forbidden
+    - ไม่พบ → not_found
+    - ลบ owner โดยไม่ใช่ owner → forbidden
+    - ลบ owner คนสุดท้าย → last_owner
+    details:
+    - route HTTP อยู่ใน repo platform-identity; repo นี้มีฟังก์ชันฐานข้อมูลและสิทธิ์ (บทบาท identity_api เรียกได้ ไม่มีสิทธิ์เขียนตารางตรง)
+    - ตัวตนยังอยู่ ลบเฉพาะสมาชิกภาพ
+    - 'ฐานข้อมูล: platform.tenancy_remove_member ใน services/platform/migrations/0009_tenancy.sql'
+    rules: []
+    data:
+    - platform.membership_roles (เขียน)
+    - platform.memberships (เขียน)
+    - platform.audit_events (เขียน)
+    screens: []
+    api: []
+    code: []
+    tests:
+    - tests/test_tenancy.py::test_members_list_patch_delete
+    - tests/test_tenancy.py::test_owner_rules
+    status: ใช้งานในโค้ด
+  - id: FL-027
+    name: เปลี่ยนชื่อ ระงับ หรือปิด workspace
+    actor: บริการอื่น
+    trigger: owner แก้การตั้งค่า workspace
+    steps:
+    - ล็อกแถว workspace
+    - ตรวจว่าเป็น owner
+    - บันทึก audit
+    - อัปเดตชื่อและ/หรือสถานะ
+    result: workspace มีชื่อ/สถานะใหม่
+    exceptions:
+    - ไม่ใช่ owner → forbidden
+    - ปิดไปแล้ว → workspace_closed
+    - สถานะไม่ใช่ active/suspended/closed → invalid_status
+    details:
+    - route HTTP อยู่ใน repo platform-identity; repo นี้มีฟังก์ชันฐานข้อมูลและสิทธิ์ (บทบาท identity_api เรียกได้ ไม่มีสิทธิ์เขียนตารางตรง)
+    - workspace ที่ suspended owner ยังเปิดกลับได้
+    - closed แล้วแก้ไม่ได้อีก
+    - 'ฐานข้อมูล: platform.tenancy_update_workspace ใน services/platform/migrations/0009_tenancy.sql'
+    rules: []
+    data:
+    - platform.workspaces (เขียน)
+    - platform.audit_events (เขียน)
+    screens: []
+    api: []
+    code: []
+    tests:
+    - tests/test_tenancy.py::test_workspace_patch_status
+    status: ใช้งานในโค้ด
+  - id: FL-028
+    name: ติดตั้ง service client ใน workspace
+    actor: บริการอื่น
+    trigger: ผู้ดูแลติดตั้งแอป/บริการให้ workspace
+    steps:
+    - ตรวจ identity.member:admin
+    - ตรวจว่า client ลงทะเบียนสำหรับสินค้านี้
+    - ตรวจว่าผู้ติดตั้งมีสิทธิ์ครบเท่าที่ client จะได้
+    - สร้างตัวตน service_account สมาชิก และ role installation:<client>
+    - บันทึก audit
+    result: บริการทำงานใน workspace ได้ (created=true/false)
+    exceptions:
+    - ผู้เรียกไม่มี identity.member:admin หรือ workspace ใช้ไม่ได้ → forbidden
+    - client ไม่ถูกต้องหรือไม่ตรงสินค้า → invalid_client
+    - สิทธิ์เกินผู้ติดตั้ง → insufficient_privilege
+    details:
+    - route HTTP อยู่ใน repo platform-identity; repo นี้มีฟังก์ชันฐานข้อมูลและสิทธิ์ (บทบาท identity_api เรียกได้ ไม่มีสิทธิ์เขียนตารางตรง)
+    - client_id รูปแบบ a-z0-9- ยาว 3-63
+    - ติดตั้งซ้ำไม่สร้างใหม่ และใช้ role เดิม
+    - ก่อนแลก token identity ถาม platform.tenancy_active ว่ายังเป็นสมาชิก active
+    - 'ฐานข้อมูล: platform.tenancy_install ใน services/platform/migrations/0009_tenancy.sql'
+    - 'ฐานข้อมูล: platform.tenancy_add_installation ใน services/platform/migrations/0009_tenancy.sql'
+    - 'ฐานข้อมูล: platform.tenancy_active ใน services/platform/migrations/0009_tenancy.sql'
+    rules: []
+    data:
+    - platform.identities (เขียน)
+    - platform.memberships (เขียน)
+    - platform.roles (เขียน)
+    screens: []
+    api: []
+    code: []
+    tests:
+    - tests/test_tenancy.py::test_install_and_reinstall
+    - tests/test_tenancy.py::test_install_only_for_the_workspace_product
+    - tests/test_tenancy.py::test_install_needs_template_permissions
+    - tests/test_tenancy.py::test_existing_human_cannot_become_installation
+    status: ใช้งานในโค้ด
+  - id: FL-029
+    name: ดู workspace ที่ service ถูกติดตั้ง
+    actor: บริการอื่น
+    trigger: service client แบบหลาย workspace ขอรายการ
+    steps:
+    - รับ identity ของ service
+    - อ่าน workspace active ที่เป็นสมาชิก
+    - คืน id ทีละหน้า
+    result: รายการ workspace ที่ต้องทำงานให้
+    exceptions: []
+    details:
+    - route HTTP อยู่ใน repo platform-identity; repo นี้มีฟังก์ชันฐานข้อมูลและสิทธิ์ (บทบาท identity_api เรียกได้ ไม่มีสิทธิ์เขียนตารางตรง)
+    - แบ่งหน้าด้วย after และ limit 1-500
+    - 'ฐานข้อมูล: platform.tenancy_installations ใน services/platform/migrations/0009_tenancy.sql'
+    rules: []
+    data:
+    - platform.memberships (อ่าน)
+    - platform.workspaces (อ่าน)
+    screens: []
+    api: []
+    code: []
+    tests:
+    - tests/test_tenancy.py::test_installations_paged_and_own
+    status: ใช้งานในโค้ด
+  - id: FL-030
+    name: ลงทะเบียน service client ของ identity ในฐานข้อมูล
+    actor: ผู้ดูแลระบบ
+    trigger: เจ้าของเขียนแถวในนาม migrator; identity อ่านเป็นรอบ
+    steps:
+    - เตรียม entry (กุญแจสาธารณะ subject workspace audience และ scope สูงสุด)
+    - เขียนแถวลงตาราง
+    - identity-api อ่านเฉพาะแถว enabled
+    result: client ใหม่ใช้ได้โดยไม่ต้อง deploy ใหม่
+    exceptions:
+    - แถวผิดรูปแบบ → ฐานข้อมูลปฏิเสธ
+    details:
+    - ไม่เก็บความลับ
+    - client_id a-z0-9- ยาว 3-63; entry เป็น object ไม่เกิน 65536 ไบต์
+    - ตาม comment ใน migration identity อ่านทุกนาทีเมื่อ IDENTITY_SERVICE_CLIENTS_DB=on
+    - คำสั่งเตรียม SQL อยู่ใน repo platform-identity
+    - 'ฐานข้อมูล: platform.identity_service_clients ใน services/platform/migrations/0014_identity_service_clients.sql'
+    rules: []
+    data:
+    - platform.identity_service_clients (อ่าน/เขียน)
+    screens: []
+    api: []
+    code: []
+    tests:
+    - tests/test_identity_service_clients.py::test_identity_api_reads_only_enabled_rows
+    - tests/test_identity_service_clients.py::test_bad_rows_are_refused
+    status: ใช้งานในโค้ด
+- id: M04
+  name: ดูงาน
+  purpose: อ่านรายการงานและรายละเอียดงานของ Tasks API
+  flows:
+  - id: FL-031
+    name: ดูรายการงาน
+    actor: บริการอื่นและ AI agent
+    trigger: ขอรายการงานพร้อมตัวกรอง
+    steps:
+    - ตรวจ tasks.task:read บน *
+    - กรองตามเงื่อนไข
+    - เรียงตามเลขงาน แล้วตัดหน้า
+    - คืน items และ next_cursor
+    result: ได้หน้าหนึ่งของรายการงาน
+    exceptions:
+    - ไม่มี token หรือ token ไม่ผ่าน → 401 unauthenticated
+    - ไม่มีสิทธิ์ → 403 (scope_insufficient หรือเหตุผลจากจุดตัดสินสิทธิ์); ต้องอนุมัติก่อน → 409 require_approval
+    - ตัวกรองผิด → 422
+    - ต่อฐานข้อมูลไม่ได้ → 503 unavailable
+    details:
+    - ทุกคำขอผูกกับ workspace ใน token (forced RLS)
+    - limit 1-200 ค่าเริ่มต้น 50; after/before; order=number หรือ -number
+    - 'ตัวกรอง: status (หลายค่า), external_source, no_external_source, project ≤200, category ≤100, priority_max 1-5, due_from, due_before (ไม่รวม), completed_from/before, created_from/before, reminder_due_before (เฉพาะที่ยังไม่ส่ง), missing_calendar_event, numbers ≤500, parent, q ≤200 (ค้น title/description), include_archived (ค่าเริ่มต้น false)'
+    - token ที่ไม่มี scope อ่านได้ 404
+    - 'MCP: tasks.list'
+    rules: []
+    data:
+    - tasks.tasks (อ่าน)
+    - platform.authorization_decisions (เขียน)
+    screens: []
+    api:
+    - GET /v1/tasks
+    code:
+    - services/tasks/tasks_api/app.py::list_tasks
+    - services/tasks/tasks_api/app.py::task_filters
+    - services/mcp/empire_mcp/server.py::tasks_list
+    tests:
+    - tests/test_tasks_relations.py::test_filters_match_the_legacy_queries
+    - tests/test_tasks_lookup.py::test_pages_cover_more_than_200_tasks_both_ways
+    - tests/test_tasks_lookup.py::test_list_defaults_are_unchanged
+    status: ใช้งานในโค้ด
+  - id: FL-032
+    name: นับสรุปงาน
+    actor: บริการอื่น
+    trigger: ขอตัวเลขสรุป
+    steps:
+    - ตรวจสิทธิ์อ่าน
+    - ใช้ตัวกรองชุดเดียวกับรายการ
+    - นับรวม และแยกกลุ่มถ้าระบุ group_by
+    result: ได้ total และจำนวนต่อกลุ่ม
+    exceptions:
+    - ไม่มี token หรือ token ไม่ผ่าน → 401 unauthenticated
+    - ไม่มีสิทธิ์ → 403 (scope_insufficient หรือเหตุผลจากจุดตัดสินสิทธิ์); ต้องอนุมัติก่อน → 409 require_approval
+    - group_by ผิด → 422
+    details:
+    - 'group_by: status, priority, project, category'
+    - นับจาก snapshot เดียว
+    - 'ตัวกรอง: status (หลายค่า), external_source, no_external_source, project ≤200, category ≤100, priority_max 1-5, due_from, due_before (ไม่รวม), completed_from/before, created_from/before, reminder_due_before (เฉพาะที่ยังไม่ส่ง), missing_calendar_event, numbers ≤500, parent, q ≤200 (ค้น title/description), include_archived (ค่าเริ่มต้น false)'
+    rules: []
+    data:
+    - tasks.tasks (อ่าน)
+    - platform.authorization_decisions (เขียน)
+    screens: []
+    api:
+    - GET /v1/tasks/stats
+    code:
+    - services/tasks/tasks_api/app.py::task_stats
+    tests:
+    - tests/test_tasks_relations.py::test_stats_count_and_group
+    - tests/test_tasks_api.py::test_grouped_stats_use_one_snapshot_with_concurrent_write
+    status: ใช้งานในโค้ด
+  - id: FL-033
+    name: เปิดงานหลายเลขพร้อมสิ่งที่รออยู่
+    actor: AI agent
+    trigger: ถามเลขงานหลายตัวในครั้งเดียว
+    steps:
+    - ตรวจสิทธิ์อ่าน
+    - ตัดเลขซ้ำ อ่านจาก snapshot แบบอ่านอย่างเดียว
+    - รวม dependency และ link
+    - ตอบทีละเลขว่า found หรือ not_found พร้อมเหตุที่ติด
+    result: รู้ว่าแต่ละงานคืออะไรและรออะไร
+    exceptions:
+    - ไม่มี token หรือ token ไม่ผ่าน → 401 unauthenticated
+    - ไม่มีสิทธิ์ → 403 (scope_insufficient หรือเหตุผลจากจุดตัดสินสิทธิ์); ต้องอนุมัติก่อน → 409 require_approval
+    - เกิน 100 เลขหรือรูปแบบผิด → 422
+    details:
+    - 1-100 เลข
+    - dependency และ link ไม่เกินอย่างละ 50 ต่องาน (ยังไม่เสร็จก่อน) มีธง truncated
+    - 'blocked_reasons: status_blocked, waiting_on_dependencies'
+    - รวมงานที่ archive แล้ว
+    - เลขของ workspace อื่นตอบ not_found
+    - มี as_of
+    - 'MCP: tasks.get_many (เติม execution เป็น unknown เสมอ)'
+    rules: []
+    data:
+    - tasks.tasks (อ่าน)
+    - platform.authorization_decisions (เขียน)
+    - tasks.task_dependencies (อ่าน)
+    - tasks.task_links (อ่าน)
+    screens: []
+    api:
+    - GET /v1/tasks/lookup
+    code:
+    - services/tasks/tasks_api/app.py::lookup_tasks
+    - services/mcp/empire_mcp/server.py::tasks_get_many
+    tests:
+    - tests/test_tasks_lookup.py::test_lookup_answers_every_number_in_order_and_once
+    - tests/test_tasks_lookup.py::test_lookup_says_what_a_task_waits_for
+    - tests/test_tasks_lookup.py::test_lookup_refuses_bad_or_unbounded_input
+    - tests/test_tasks_lookup.py::test_lookup_needs_a_token_and_a_live_read_permission
+    status: ใช้งานในโค้ด
+  - id: FL-034
+    name: เปิดงานด้วยรหัส UUID
+    actor: บริการอื่นและ AI agent
+    trigger: ขอรายละเอียดงาน
+    steps:
+    - ตรวจสิทธิ์อ่านงานนั้น
+    - อ่านแถวงาน
+    - คืนงานทั้งก้อน
+    result: ได้รายละเอียดงาน
+    exceptions:
+    - ไม่มี token หรือ token ไม่ผ่าน → 401 unauthenticated
+    - token ไม่มี scope หรือไม่มีสิทธิ์อ่าน → 404 not_found (ไม่บอกว่ามีข้อมูลหรือไม่)
+    - ไม่พบ → 404
+    details:
+    - ทุกคำขอผูกกับ workspace ใน token (forced RLS)
+    - 'MCP: tasks.get (task_id)'
+    rules: []
+    data:
+    - tasks.tasks (อ่าน)
+    - platform.authorization_decisions (เขียน)
+    screens: []
+    api:
+    - GET /v1/tasks/{task_id}
+    code:
+    - services/tasks/tasks_api/app.py::get_task
+    - services/mcp/empire_mcp/server.py::tasks_get
+    tests:
+    - tests/test_tasks_api.py::test_owner_lifecycle_with_outbox_and_audit
+    - tests/test_tasks_api.py::test_other_workspace_sees_nothing
+    - tests/test_tasks_api.py::test_agent_without_delegation_learns_nothing
+    status: ใช้งานในโค้ด
+  - id: FL-035
+    name: เปิดงานด้วยเลขงาน
+    actor: AI agent
+    trigger: ถามด้วยเลขงาน
+    steps:
+    - หาแถวจากเลขงาน
+    - ตรวจสิทธิ์อ่านงานนั้น
+    - คืนงาน
+    result: ได้รายละเอียดงาน
+    exceptions:
+    - ไม่มี token หรือ token ไม่ผ่าน → 401 unauthenticated
+    - ไม่พบหรือไม่มีสิทธิ์ → 404
+    details:
+    - เลขงานเรียงต่อกันแยกตาม workspace
+    - 'MCP: tasks.get (number)'
+    rules: []
+    data:
+    - tasks.tasks (อ่าน)
+    - platform.authorization_decisions (เขียน)
+    screens: []
+    api:
+    - GET /v1/tasks/number/{number}
+    code:
+    - services/tasks/tasks_api/app.py::get_by_number
+    tests:
+    - tests/test_tasks_lookup.py::test_number_routes_keep_their_answers
+    - tests/test_mcp.py::test_get_takes_a_number_or_a_uuid_but_not_both
+    status: ใช้งานในโค้ด
+  - id: FL-036
+    name: เปิดงานด้วยกุญแจจากระบบภายนอก
+    actor: บริการอื่น
+    trigger: ระบบซิงก์ถามว่ามีงานนี้แล้วหรือยัง
+    steps:
+    - หาแถวจาก source และ external_id
+    - ตรวจสิทธิ์อ่าน
+    - คืนงาน
+    result: ได้งานที่ผูกกับรายการภายนอก
+    exceptions:
+    - ไม่มี token หรือ token ไม่ผ่าน → 401 unauthenticated
+    - ไม่พบหรือไม่มีสิทธิ์ → 404
+    details:
+    - source รูปแบบ a-z0-9_.- ยาวไม่เกิน 64; external_id 1-200 (มี / ได้)
+    rules: []
+    data:
+    - tasks.tasks (อ่าน)
+    - platform.authorization_decisions (เขียน)
+    screens: []
+    api:
+    - GET /v1/tasks/external/{source}/{external_id}
+    code:
+    - services/tasks/tasks_api/app.py::get_external
+    tests:
+    - tests/test_tasks_relations.py::test_external_identity_is_set_once
+    status: ใช้งานในโค้ด
+  - id: FL-037
+    name: ดูประเภทงาน
+    actor: บริการอื่น
+    trigger: ขอรายการ task type
+    steps:
+    - ตรวจสิทธิ์อ่าน
+    - อ่านประเภท (รวมที่ปิดใช้ถ้า include_inactive)
+    - คืนรายการ
+    result: ได้รายการประเภทงาน
+    exceptions:
+    - ไม่มี token หรือ token ไม่ผ่าน → 401 unauthenticated
+    - ไม่มีสิทธิ์ → 403 (scope_insufficient หรือเหตุผลจากจุดตัดสินสิทธิ์); ต้องอนุมัติก่อน → 409 require_approval
+    details:
+    - ไม่มี route สำหรับสร้างหรือแก้ประเภทงาน
+    rules: []
+    data:
+    - tasks.task_types (อ่าน)
+    screens: []
+    api:
+    - GET /v1/task-types
+    code:
+    - services/tasks/tasks_api/app.py::list_task_types
+    tests:
+    - tests/test_tasks_relations.py::test_task_types_and_other_workspaces_see_nothing
+    status: ใช้งานในโค้ด
+- id: M05
+  name: สร้างและแก้งาน
+  purpose: ทุกการเปลี่ยนแปลงของงาน พร้อมสิทธิ์ เวอร์ชัน และ audit
+  flows:
+  - id: FL-038
+    name: สร้างงาน
+    actor: บริการอื่นและ AI agent
+    trigger: ส่งข้อมูลงานใหม่
+    steps:
+    - ตรวจ tasks.task:write
+    - ถ้า Idempotency-Key เคยสำเร็จ ตอบงานเดิม
+    - เปิด execution และตรวจสิทธิ์แบบล็อก
+    - เพิ่มแถวงานและออกเลขงาน
+    - เขียน outbox tasks.task.created และ audit
+    result: ได้งานใหม่ (201) หรือของเดิมเมื่อส่งซ้ำ (200)
+    exceptions:
+    - ไม่มี token หรือ token ไม่ผ่าน → 401 unauthenticated
+    - ไม่มี scope/สิทธิ์เขียน → 403; ต้องอนุมัติ → 409 require_approval
+    - ปิดสวิตช์การเขียนอยู่ → 503 writes_disabled
+    - ช่องเกินหรือผิด → 422
+    - อ้างถึงสิ่งที่ไม่มี → 422 reference_not_found
+    - ชนข้อมูลซ้ำหรือ key เดิมที่ยังไม่สำเร็จ → 409 conflict
+    details:
+    - title 1-500; status ค่าเริ่มต้น todo; priority 1-5 ค่าเริ่มต้น 3
+    - status done จะตั้ง completed_at
+    - ส่งซ้ำต้องยังมีสิทธิ์อ่านงานนั้น
+    - ไม่รับช่องที่ไม่รู้จัก
+    - 'ทำใน transaction เดียว: เปิด execution, ตรวจสิทธิ์ซ้ำแบบล็อกแถว, แก้ข้อมูล, เขียน outbox และ audit (audit เก็บเฉพาะ hash ของแถวก่อน/หลัง)'
+    - 'MCP: tasks.create (title, description, priority, project, tags, due_date)'
+    rules: []
+    data:
+    - tasks.tasks (อ่าน/เขียน)
+    - tasks.outbox (เขียน)
+    - platform.executions (เขียน)
+    - platform.audit_events (เขียน)
+    - platform.authorization_decisions (เขียน)
+    - tasks.workspace_counters (เขียน)
+    screens: []
+    api:
+    - POST /v1/tasks
+    code:
+    - services/tasks/tasks_api/app.py::create_task
+    - services/tasks/tasks_api/app.py::acting
+    - services/tasks/tasks_api/app.py::emit
+    - services/mcp/empire_mcp/server.py::tasks_create
+    tests:
+    - tests/test_tasks_api.py::test_idempotent_create
+    - tests/test_tasks_api.py::test_idempotent_create_replay_requires_current_read
+    - tests/test_tasks_api.py::test_idempotent_create_replay_rechecks_live_delegation
+    - tests/test_tasks_api.py::test_read_only_member_cannot_write
+    - tests/test_resilience.py::test_concurrent_writes_get_unique_contiguous_numbers
+    status: ใช้งานในโค้ด
+  - id: FL-039
+    name: แก้งาน
+    actor: บริการอื่นและ AI agent
+    trigger: ส่งเฉพาะช่องที่จะเปลี่ยน
+    steps:
+    - เลือกสิทธิ์ตามช่องที่แก้
+    - ตรวจสิทธิ์ เปิด execution และล็อกแถว
+    - ถ้าส่ง If-Match ให้เทียบเวอร์ชัน
+    - แก้ค่า เขียน outbox updated และ audit
+    result: งานมีค่าใหม่และเวอร์ชันใหม่
+    exceptions:
+    - ไม่มี token หรือ token ไม่ผ่าน → 401 unauthenticated
+    - ไม่มี scope/สิทธิ์เขียน → 403; ต้องอนุมัติ → 409 require_approval
+    - ปิดสวิตช์การเขียนอยู่ → 503 writes_disabled
+    - ไม่พบงาน หรือไม่มีสิทธิ์อ่านงานนั้น → 404 not_found
+    - ไม่ส่งช่องใดเลย → 422 empty_update
+    - If-Match ไม่ตรง → 412 version_mismatch
+    details:
+    - แก้เฉพาะ status, due_date, progress_percent → tasks.status:write
+    - แก้เฉพาะ calendar_event_id → tasks.calendar:write
+    - อย่างอื่น → tasks.task:write
+    - ตั้ง status ได้ todo, in_progress, blocked, cancelled (ตั้ง done ไม่ได้)
+    - เปิดงานที่ done ใหม่จะล้าง completed_at
+    - If-Match ไม่บังคับ
+    - 'ทำใน transaction เดียว: เปิด execution, ตรวจสิทธิ์ซ้ำแบบล็อกแถว, แก้ข้อมูล, เขียน outbox และ audit (audit เก็บเฉพาะ hash ของแถวก่อน/หลัง)'
+    - 'MCP: tasks.update (title, description, status, priority, due_date, tags; ล้างค่าเป็นว่างไม่ได้)'
+    rules: []
+    data:
+    - tasks.tasks (อ่าน/เขียน)
+    - tasks.outbox (เขียน)
+    - platform.executions (เขียน)
+    - platform.audit_events (เขียน)
+    - platform.authorization_decisions (เขียน)
+    screens: []
+    api:
+    - PATCH /v1/tasks/{task_id}
+    code:
+    - services/tasks/tasks_api/app.py::update_task
+    - services/tasks/tasks_api/app.py::change
+    - services/tasks/tasks_api/app.py::authorized_for
+    - services/mcp/empire_mcp/server.py::tasks_update
+    tests:
+    - tests/test_tasks_relations.py::test_reopening_clears_completion
+    - tests/test_tasks_api.py::test_owner_lifecycle_with_outbox_and_audit
+    - tests/test_tasks_api.py::test_delegation_revoked_after_precheck_is_refused
+    status: ใช้งานในโค้ด
+  - id: FL-040
+    name: ปิดงานว่าเสร็จ
+    actor: บริการอื่นและ AI agent
+    trigger: สั่ง complete
+    steps:
+    - ตรวจ tasks.status:write
+    - ล็อกแถวงาน
+    - ตั้ง done, progress 100 และ completed_at (คงค่าเดิมถ้ามี)
+    - เขียน outbox completed และ audit
+    result: งานเป็น done
+    exceptions:
+    - ไม่มี token หรือ token ไม่ผ่าน → 401 unauthenticated
+    - ไม่มี scope/สิทธิ์เขียน → 403; ต้องอนุมัติ → 409 require_approval
+    - ปิดสวิตช์การเขียนอยู่ → 503 writes_disabled
+    - ไม่พบงาน หรือไม่มีสิทธิ์อ่านงานนั้น → 404 not_found
+    details:
+    - ไม่มีการตรวจเวอร์ชัน
+    - 'MCP: tasks.complete'
+    rules: []
+    data:
+    - tasks.tasks (อ่าน/เขียน)
+    - tasks.outbox (เขียน)
+    - platform.executions (เขียน)
+    - platform.audit_events (เขียน)
+    - platform.authorization_decisions (เขียน)
+    screens: []
+    api:
+    - POST /v1/tasks/{task_id}/complete
+    code:
+    - services/tasks/tasks_api/app.py::complete_task
+    - services/mcp/empire_mcp/server.py::tasks_complete
+    tests:
+    - tests/test_tasks_api.py::test_owner_lifecycle_with_outbox_and_audit
+    - tests/test_tasks_api.py::test_agent_write_is_attributed_to_the_delegation
+    status: ใช้งานในโค้ด
+  - id: FL-041
+    name: ลบงานถาวร
+    actor: เจ้าของ
+    trigger: สั่งลบพร้อมรหัสการอนุมัติ
+    steps:
+    - ตรวจ tasks.task:delete
+    - ส่ง X-Empire-Approval เป็นรหัสอนุมัติ
+    - ตรวจอนุมัติแบบล็อกและใช้ครั้งเดียว
+    - ลบแถวงาน เขียน outbox deleted และ audit
+    result: งานถูกลบถาวร (204)
+    exceptions:
+    - ไม่มี token หรือ token ไม่ผ่าน → 401 unauthenticated
+    - ไม่มี scope/สิทธิ์เขียน → 403; ต้องอนุมัติ → 409 require_approval
+    - ปิดสวิตช์การเขียนอยู่ → 503 writes_disabled
+    - ไม่พบงาน หรือไม่มีสิทธิ์อ่านงานนั้น → 404 not_found
+    - policy บังคับอนุมัติแต่ไม่มี/หมดอายุ/ใช้แล้ว → 409 require_approval
+    - การอนุมัติถูกปฏิเสธ → 403
+    details:
+    - การอนุมัติผูกกับผู้ขอ action และงานนั้นเท่านั้น มีวันหมดอายุ ใช้ได้ครั้งเดียว
+    - ไม่มีใน MCP และไม่มี automation ถือสิทธิ์นี้
+    - นโยบายให้ใช้ archive แทน
+    - ไม่มี API หรือคำสั่งสร้าง approval ต้องเขียนแถวในฐานข้อมูล
+    - 'ฐานข้อมูล: platform.authorize ใน services/platform/migrations/0012_approval_binding.sql'
+    rules: []
+    data:
+    - tasks.tasks (อ่าน/เขียน)
+    - tasks.outbox (เขียน)
+    - platform.executions (เขียน)
+    - platform.audit_events (เขียน)
+    - platform.authorization_decisions (เขียน)
+    - platform.approvals (อ่าน/เขียน)
+    screens: []
+    api:
+    - DELETE /v1/tasks/{task_id}
+    code:
+    - services/tasks/tasks_api/app.py::delete_task
+    tests:
+    - tests/test_tasks_api.py::test_delete_needs_an_approval
+    - tests/test_tasks_api.py::test_a_delete_approval_is_bound_to_its_requester
+    - tests/test_authz.py::test_an_approval_is_spent_once_by_the_acting_transaction
+    status: ใช้งานในโค้ด
+  - id: FL-042
+    name: เก็บงานเข้ากรุ (archive)
+    actor: บริการอื่น
+    trigger: สั่ง archive พร้อมเหตุผล
+    steps:
+    - ตรวจ tasks.archive:write
+    - ล็อกแถวงาน
+    - ตั้ง archived_at (คงค่าเดิมถ้ามี) และเหตุผล
+    - เขียน outbox archived และ audit
+    result: งานหายจากรายการปกติ แต่ข้อมูลครบ
+    exceptions:
+    - ไม่มี token หรือ token ไม่ผ่าน → 401 unauthenticated
+    - ไม่มี scope/สิทธิ์เขียน → 403; ต้องอนุมัติ → 409 require_approval
+    - ปิดสวิตช์การเขียนอยู่ → 503 writes_disabled
+    - ไม่พบงาน หรือไม่มีสิทธิ์อ่านงานนั้น → 404 not_found
+    - reason ว่างหรือเกิน 500 → 422
+    details:
+    - reason 1-500
+    - 'นโยบาย: เก็บอย่างน้อย 365 วัน ยังไม่มีงานล้างข้อมูล'
+    - ไม่มีใน MCP
+    rules: []
+    data:
+    - tasks.tasks (อ่าน/เขียน)
+    - tasks.outbox (เขียน)
+    - platform.executions (เขียน)
+    - platform.audit_events (เขียน)
+    - platform.authorization_decisions (เขียน)
+    screens: []
+    api:
+    - POST /v1/tasks/{task_id}/archive
+    code:
+    - services/tasks/tasks_api/app.py::archive_task
+    tests:
+    - tests/test_tasks_writer_parity.py::test_writer_fields_round_trip_and_archive
+    status: ใช้งานในโค้ด
+  - id: FL-043
+    name: เอางานออกจากกรุ
+    actor: บริการอื่น
+    trigger: สั่ง unarchive
+    steps:
+    - ตรวจ tasks.archive:write
+    - ล็อกแถวงาน
+    - ล้างค่า archive
+    - เขียน outbox unarchived และ audit
+    result: งานกลับมาอยู่ในรายการ
+    exceptions:
+    - ไม่มี token หรือ token ไม่ผ่าน → 401 unauthenticated
+    - ไม่มี scope/สิทธิ์เขียน → 403; ต้องอนุมัติ → 409 require_approval
+    - ปิดสวิตช์การเขียนอยู่ → 503 writes_disabled
+    - ไม่พบงาน หรือไม่มีสิทธิ์อ่านงานนั้น → 404 not_found
+    details:
+    - ไม่มีใน MCP
+    rules: []
+    data:
+    - tasks.tasks (อ่าน/เขียน)
+    - tasks.outbox (เขียน)
+    - platform.executions (เขียน)
+    - platform.audit_events (เขียน)
+    - platform.authorization_decisions (เขียน)
+    screens: []
+    api:
+    - POST /v1/tasks/{task_id}/unarchive
+    code:
+    - services/tasks/tasks_api/app.py::unarchive_task
+    tests:
+    - tests/test_tasks_writer_parity.py::test_writer_fields_round_trip_and_archive
+    status: ใช้งานในโค้ด
+  - id: FL-044
+    name: สร้างหรืออัปเดตงานจากระบบภายนอก
+    actor: บริการอื่น
+    trigger: ระบบซิงก์ส่งรายการด้วยกุญแจ source/external_id
+    steps:
+    - ตรวจ tasks.task:write บน external:<source>:<id>
+    - ถ้ายังไม่มี สร้างงาน (201)
+    - ถ้ามี แก้เฉพาะช่องที่ส่งและต่างจากเดิม (ตรวจ If-Match ถ้าส่ง)
+    - เขียน outbox และ audit เมื่อเปลี่ยน
+    result: ผล created, updated หรือ unchanged
+    exceptions:
+    - ไม่มี token หรือ token ไม่ผ่าน → 401 unauthenticated
+    - ไม่มี scope/สิทธิ์เขียน → 403; ต้องอนุมัติ → 409 require_approval
+    - ปิดสวิตช์การเขียนอยู่ → 503 writes_disabled
+    - If-Match ไม่ตรง หรือส่ง If-Match ตอนยังไม่มีงาน → 412
+    details:
+    - กันสร้างซ้ำเมื่อส่งพร้อมกัน
+    - คืนงานเต็มเฉพาะผู้มีสิทธิ์อ่าน ไม่งั้นคืนแค่ id กับ version
+    - route นี้ตั้ง status ได้ทุกค่ารวม done โดยใช้แค่ tasks.task:write
+    rules: []
+    data:
+    - tasks.tasks (อ่าน/เขียน)
+    - tasks.outbox (เขียน)
+    - platform.executions (เขียน)
+    - platform.audit_events (เขียน)
+    - platform.authorization_decisions (เขียน)
+    screens: []
+    api:
+    - PUT /v1/tasks/external/{source}/{external_id}
+    code:
+    - services/tasks/tasks_api/app.py::upsert_external
+    tests:
+    - tests/test_tasks_writer_parity.py::test_external_upsert_creates_once_then_updates_or_does_nothing
+    - tests/test_tasks_writer_parity.py::test_concurrent_external_upserts_create_one_task
+    - tests/test_tasks_writer_parity.py::test_same_external_key_in_another_workspace_is_separate
+    - tests/test_tasks_api.py::test_external_upsert_gives_write_only_callers_no_task_content
+    - tests/test_tasks_relations.py::test_upsert_with_if_match_never_clobbers_a_newer_edit
+    status: ใช้งานในโค้ด
+  - id: FL-045
+    name: ผูกงานเดิมกับรหัสภายนอก
+    actor: บริการอื่น
+    trigger: งานถูกส่งออกไประบบอื่นแล้ว ต้องจำรหัส
+    steps:
+    - ตรวจ tasks.task:write
+    - ล็อกแถวงาน
+    - ตั้ง source และ external_id ครั้งแรก
+    - เขียน outbox และ audit
+    result: งานผูกกับรายการภายนอก
+    exceptions:
+    - ไม่มี token หรือ token ไม่ผ่าน → 401 unauthenticated
+    - ไม่มี scope/สิทธิ์เขียน → 403; ต้องอนุมัติ → 409 require_approval
+    - ปิดสวิตช์การเขียนอยู่ → 503 writes_disabled
+    - ไม่พบงาน หรือไม่มีสิทธิ์อ่านงานนั้น → 404 not_found
+    - งานมีรหัสอื่นอยู่แล้ว → 409 identity_already_set
+    - รหัสนี้ถูกใช้กับงานอื่น → 409 conflict
+    details:
+    - ส่งค่าเดิมซ้ำ = ไม่เปลี่ยน
+    - ตั้งได้ครั้งเดียว
+    rules: []
+    data:
+    - tasks.tasks (อ่าน/เขียน)
+    - tasks.outbox (เขียน)
+    - platform.executions (เขียน)
+    - platform.audit_events (เขียน)
+    - platform.authorization_decisions (เขียน)
+    screens: []
+    api:
+    - PUT /v1/tasks/{task_id}/external-identity
+    code:
+    - services/tasks/tasks_api/app.py::set_external_identity
+    tests:
+    - tests/test_tasks_relations.py::test_external_identity_is_set_once
+    status: ใช้งานในโค้ด
+  - id: FL-046
+    name: บันทึกว่าส่งการเตือนแล้ว
+    actor: บริการอื่น
+    trigger: ตัวส่งการเตือนแจ้งว่าส่งสำเร็จ
+    steps:
+    - ตรวจ tasks.reminder:write
+    - เพิ่มบันทึกตาม (งาน, เวลาเตือน, ช่องทาง)
+    - ตั้ง reminder_sent เมื่อเวลาตรงกับที่ตั้งไว้
+    - เขียน event tasks.reminder.delivered
+    result: บันทึกการส่งครั้งเดียว ส่งซ้ำตอบ already_recorded
+    exceptions:
+    - ไม่มี token หรือ token ไม่ผ่าน → 401 unauthenticated
+    - ไม่มี scope/สิทธิ์เขียน → 403; ต้องอนุมัติ → 409 require_approval
+    - ปิดสวิตช์การเขียนอยู่ → 503 writes_disabled
+    - ไม่พบงาน หรือไม่มีสิทธิ์อ่านงานนั้น → 404 not_found
+    details:
+    - channel รูปแบบ a-z0-9- ยาวไม่เกิน 32
+    - repo นี้ไม่ได้ส่งการเตือนเอง
+    rules: []
+    data:
+    - tasks.reminder_deliveries (เขียน)
+    - tasks.tasks (เขียน)
+    - tasks.outbox (เขียน)
+    - platform.audit_events (เขียน)
+    screens: []
+    api:
+    - POST /v1/tasks/{task_id}/reminders/delivered
+    code:
+    - services/tasks/tasks_api/app.py::reminder_delivered
+    tests:
+    - tests/test_tasks_writer_parity.py::test_reminder_delivery_is_recorded_once
+    status: ใช้งานในโค้ด
+  - id: FL-047
+    name: สร้างรอบงานของงานที่ทำซ้ำ
+    actor: บริการอื่น
+    trigger: สั่ง generate จนถึงวันที่กำหนด
+    steps:
+    - ตรวจ tasks.occurrence:write
+    - อ่านกฎทำซ้ำของงานแม่
+    - คำนวณวันรอบถัดไปจนถึง until
+    - เพิ่มงานรอบที่ยังไม่มี ชื่อ [R{n}]
+    result: ได้จำนวน created และ existing
+    exceptions:
+    - ไม่มี token หรือ token ไม่ผ่าน → 401 unauthenticated
+    - ไม่มี scope/สิทธิ์เขียน → 403; ต้องอนุมัติ → 409 require_approval
+    - ปิดสวิตช์การเขียนอยู่ → 503 writes_disabled
+    - ไม่พบงาน หรือไม่มีสิทธิ์อ่านงานนั้น → 404 not_found
+    - ไม่มีกฎทำซ้ำหรือกฎอ่านไม่ออก → 422 no_recurrence_rule
+    details:
+    - 'กฎ: daily, weekly, biweekly, monthly (นับ 30 วัน), every N d|w|months'
+    - ครั้งละไม่เกิน 366 รอบ เรียกซ้ำเพื่อทำต่อ
+    - กันซ้ำด้วย (งานแม่, เลขรอบ)
+    rules: []
+    data:
+    - tasks.tasks (อ่าน/เขียน)
+    - tasks.outbox (เขียน)
+    - platform.executions (เขียน)
+    - platform.audit_events (เขียน)
+    - platform.authorization_decisions (เขียน)
+    screens: []
+    api:
+    - POST /v1/tasks/{task_id}/occurrences/generate
+    code:
+    - services/tasks/tasks_api/app.py::generate_occurrences
+    - services/tasks/tasks_api/app.py::next_occurrence
+    - services/tasks/tasks_api/app.py::recurrence_step
+    tests:
+    - tests/test_tasks_writer_parity.py::test_recurring_occurrences_are_generated_once
+    - tests/test_tasks_writer_parity.py::test_generate_requires_a_rule
+    - tests/test_tasks_writer_parity.py::test_generate_is_capped_per_call_and_a_retry_continues
+    - tests/test_tasks_writer_parity.py::test_generate_rejects_a_zero_interval_instead_of_looping
+    status: ใช้งานในโค้ด
+- id: M06
+  name: ความสัมพันธ์ของงาน
+  purpose: ลิงก์ ผู้รับผิดชอบ role ที่เสนอ และลำดับการรอกันของงาน
+  flows:
+  - id: FL-048
+    name: ลิงก์งานกับเป้าหมาย/โปรเจกต์/สิ่งอื่น
+    actor: บริการอื่นและ AI agent
+    trigger: เพิ่มลิงก์ให้งาน
+    steps:
+    - ตรวจ tasks.link:write
+    - ล็อกแถวงาน
+    - เพิ่มหรืออัปเดตลิงก์ (งาน, relation, target_ref)
+    - เขียน outbox linked และ audit
+    result: งานมีลิงก์ (201) และกราฟเห็นเส้นเชื่อมเมื่อส่งเหตุการณ์แล้ว
+    exceptions:
+    - ไม่มี token หรือ token ไม่ผ่าน → 401 unauthenticated
+    - ไม่มี scope/สิทธิ์เขียน → 403; ต้องอนุมัติ → 409 require_approval
+    - ปิดสวิตช์การเขียนอยู่ → 503 writes_disabled
+    - ไม่พบงาน หรือไม่มีสิทธิ์อ่านงานนั้น → 404 not_found
+    - relation/target ผิด → 422
+    details:
+    - 'relation: supports-goal, belongs-to, related-to, depends-on, part-of'
+    - 'target_type: goal, project, context, skill, task'
+    - target_ref เป็น empire URN
+    - attributes ถูกแทนเฉพาะเมื่อส่งมา
+    - 'MCP: tasks.link'
+    rules: []
+    data:
+    - tasks.task_links (เขียน)
+    - tasks.outbox (เขียน)
+    - platform.audit_events (เขียน)
+    - platform.executions (เขียน)
+    screens: []
+    api:
+    - POST /v1/tasks/{task_id}/links
+    code:
+    - services/tasks/tasks_api/app.py::link_task
+    - services/mcp/empire_mcp/server.py::tasks_link
+    tests:
+    - tests/test_tasks_relations.py::test_links_list_by_task_and_target_and_keep_attributes
+    - tests/test_tasks_contract.py::test_invalid_link_target_is_rejected
+    status: ใช้งานในโค้ด
+  - id: FL-049
+    name: ดูลิงก์ของงาน
+    actor: บริการอื่น
+    trigger: ค้นลิงก์ตามงานหรือเป้าหมาย
+    steps:
+    - ตรวจสิทธิ์อ่าน
+    - กรองตาม task, relation, target_type, target_ref
+    - คืนรายการ
+    result: ได้รายการลิงก์
+    exceptions:
+    - ไม่มี token หรือ token ไม่ผ่าน → 401 unauthenticated
+    - ไม่มีสิทธิ์ → 403 (scope_insufficient หรือเหตุผลจากจุดตัดสินสิทธิ์); ต้องอนุมัติก่อน → 409 require_approval
+    details:
+    - แบ่งหน้า offset, limit 1-500 ค่าเริ่มต้น 200
+    - target_ref ≤300
+    rules: []
+    data:
+    - tasks.task_links (อ่าน)
+    screens: []
+    api:
+    - GET /v1/task-links
+    code:
+    - services/tasks/tasks_api/app.py::list_links
+    tests:
+    - tests/test_tasks_relations.py::test_links_list_by_task_and_target_and_keep_attributes
+    status: ใช้งานในโค้ด
+  - id: FL-050
+    name: ถอนลิงก์
+    actor: บริการอื่น
+    trigger: ลบลิงก์ของงาน
+    steps:
+    - ตรวจ tasks.link:write
+    - ลบลิงก์ที่ตรง relation และ target_ref
+    - เขียน outbox unlinked และ audit
+    result: ตอบ removed หรือ absent; กราฟถอนเส้นเชื่อมแต่เก็บประวัติ
+    exceptions:
+    - ไม่มี token หรือ token ไม่ผ่าน → 401 unauthenticated
+    - ไม่มี scope/สิทธิ์เขียน → 403; ต้องอนุมัติ → 409 require_approval
+    - ปิดสวิตช์การเขียนอยู่ → 503 writes_disabled
+    - ไม่พบงาน หรือไม่มีสิทธิ์อ่านงานนั้น → 404 not_found
+    details:
+    - ไม่มีใน MCP
+    rules: []
+    data:
+    - tasks.task_links (เขียน)
+    - tasks.outbox (เขียน)
+    - platform.audit_events (เขียน)
+    - platform.executions (เขียน)
+    screens: []
+    api:
+    - DELETE /v1/tasks/{task_id}/links
+    code:
+    - services/tasks/tasks_api/app.py::unlink_task
+    tests:
+    - tests/test_tasks_relations.py::test_withdrawals_remove_only_what_is_asked
+    - tests/test_tasks_relations.py::test_unlink_retracts_the_graph_edge
+    status: ใช้งานในโค้ด
+  - id: FL-051
+    name: มอบหมายงาน
+    actor: บริการอื่น
+    trigger: กำหนดคน role หรือทีมให้งาน
+    steps:
+    - ตรวจ tasks.assignment:write
+    - ล็อกแถวงาน
+    - เพิ่มการมอบหมาย
+    - เขียน outbox assigned และ audit
+    result: ตอบ created หรือ unchanged
+    exceptions:
+    - ไม่มี token หรือ token ไม่ผ่าน → 401 unauthenticated
+    - ไม่มี scope/สิทธิ์เขียน → 403; ต้องอนุมัติ → 409 require_approval
+    - ปิดสวิตช์การเขียนอยู่ → 503 writes_disabled
+    - ไม่พบงาน หรือไม่มีสิทธิ์อ่านงานนั้น → 404 not_found
+    details:
+    - 'assignee_type: identity, role, team; ref 1-200; name ≤200'
+    - 'assignment_type: assigned (ค่าเริ่มต้น), cc, viewer'
+    - ไม่มี route ถอนการมอบหมาย
+    - การมอบหมายไม่ได้ให้สิทธิ์เข้าถึง
+    rules: []
+    data:
+    - tasks.task_assignments (เขียน)
+    - tasks.outbox (เขียน)
+    - platform.audit_events (เขียน)
+    - platform.executions (เขียน)
+    screens: []
+    api:
+    - PUT /v1/tasks/{task_id}/assignments
+    code:
+    - services/tasks/tasks_api/app.py::assign_task
+    tests:
+    - tests/test_tasks_relations.py::test_assignments_are_idempotent_and_need_their_permission
+    status: ใช้งานในโค้ด
+  - id: FL-052
+    name: ดูการมอบหมาย
+    actor: บริการอื่น
+    trigger: ค้นการมอบหมาย
+    steps:
+    - ตรวจสิทธิ์อ่าน
+    - กรองตามงานหรือผู้รับ
+    - คืนรายการ
+    result: ได้รายการการมอบหมาย
+    exceptions:
+    - ไม่มี token หรือ token ไม่ผ่าน → 401 unauthenticated
+    - ไม่มีสิทธิ์ → 403 (scope_insufficient หรือเหตุผลจากจุดตัดสินสิทธิ์); ต้องอนุมัติก่อน → 409 require_approval
+    details:
+    - แบ่งหน้า offset, limit 1-500 ค่าเริ่มต้น 200
+    rules: []
+    data:
+    - tasks.task_assignments (อ่าน)
+    screens: []
+    api:
+    - GET /v1/task-assignments
+    code:
+    - services/tasks/tasks_api/app.py::list_assignments
+    tests:
+    - tests/test_tasks_relations.py::test_assignments_are_idempotent_and_need_their_permission
+    status: ใช้งานในโค้ด
+  - id: FL-053
+    name: เสนอ role ให้งาน
+    actor: บริการอื่น
+    trigger: ตัวจัดเส้นทางเสนอว่างานนี้เป็นของ role ไหน
+    steps:
+    - ตรวจ tasks.suggestion:write
+    - ล็อกแถวงาน
+    - เพิ่มหรืออัปเดตข้อเสนอ (role, ทะเบียนต้นทาง)
+    - เขียน outbox role-suggested และ audit
+    result: ตอบ created, updated หรือ unchanged
+    exceptions:
+    - ไม่มี token หรือ token ไม่ผ่าน → 401 unauthenticated
+    - ไม่มี scope/สิทธิ์เขียน → 403; ต้องอนุมัติ → 409 require_approval
+    - ปิดสวิตช์การเขียนอยู่ → 503 writes_disabled
+    - ไม่พบงาน หรือไม่มีสิทธิ์อ่านงานนั้น → 404 not_found
+    details:
+    - role_id 1-200, source_registry 1-300, confidence high/medium/low, match_reason 1-2000
+    - ไม่ส่ง review_status จะคงผลรีวิวเดิม
+    rules: []
+    data:
+    - tasks.task_role_suggestions (เขียน)
+    - tasks.outbox (เขียน)
+    - platform.audit_events (เขียน)
+    - platform.executions (เขียน)
+    screens: []
+    api:
+    - PUT /v1/tasks/{task_id}/role-suggestions
+    code:
+    - services/tasks/tasks_api/app.py::suggest_role
+    tests:
+    - tests/test_tasks_relations.py::test_role_suggestions_upsert_review_and_compare_and_set
+    status: ใช้งานในโค้ด
+  - id: FL-054
+    name: รีวิวข้อเสนอ role
+    actor: เจ้าของ
+    trigger: รับหรือปัดข้อเสนอ
+    steps:
+    - ตรวจ tasks.suggestion:write
+    - เทียบ expected_status กับค่าปัจจุบัน
+    - ตั้ง review_status ใหม่
+    - เขียน outbox และ audit
+    result: ตอบ updated หรือ unchanged
+    exceptions:
+    - ไม่มี token หรือ token ไม่ผ่าน → 401 unauthenticated
+    - ไม่มี scope/สิทธิ์เขียน → 403; ต้องอนุมัติ → 409 require_approval
+    - ปิดสวิตช์การเขียนอยู่ → 503 writes_disabled
+    - ไม่พบงาน หรือไม่มีสิทธิ์อ่านงานนั้น → 404 not_found
+    details:
+    - 'review_status: suggested, accepted, dismissed'
+    - expected_status กันเขียนทับกัน ไม่ตรงจะตอบ unchanged
+    rules: []
+    data:
+    - tasks.task_role_suggestions (เขียน)
+    - tasks.outbox (เขียน)
+    - platform.audit_events (เขียน)
+    - platform.executions (เขียน)
+    screens: []
+    api:
+    - PATCH /v1/tasks/{task_id}/role-suggestions
+    code:
+    - services/tasks/tasks_api/app.py::review_role
+    tests:
+    - tests/test_tasks_relations.py::test_role_suggestions_upsert_review_and_compare_and_set
+    status: ใช้งานในโค้ด
+  - id: FL-055
+    name: ถอนข้อเสนอ role
+    actor: บริการอื่น
+    trigger: ลบข้อเสนอที่ไม่ใช้แล้ว
+    steps:
+    - ตรวจ tasks.suggestion:write
+    - ลบตาม role_id และ source_registry (จำกัดสถานะได้ด้วย only_status)
+    - เขียน outbox และ audit
+    result: ตอบ removed หรือ absent
+    exceptions:
+    - ไม่มี token หรือ token ไม่ผ่าน → 401 unauthenticated
+    - ไม่มี scope/สิทธิ์เขียน → 403; ต้องอนุมัติ → 409 require_approval
+    - ปิดสวิตช์การเขียนอยู่ → 503 writes_disabled
+    - ไม่พบงาน หรือไม่มีสิทธิ์อ่านงานนั้น → 404 not_found
+    details:
+    - only_status กันลบข้อเสนอที่คนรีวิวแล้ว
+    rules: []
+    data:
+    - tasks.task_role_suggestions (เขียน)
+    - tasks.outbox (เขียน)
+    - platform.audit_events (เขียน)
+    - platform.executions (เขียน)
+    screens: []
+    api:
+    - DELETE /v1/tasks/{task_id}/role-suggestions
+    code:
+    - services/tasks/tasks_api/app.py::withdraw_role
+    tests:
+    - tests/test_tasks_relations.py::test_withdrawals_remove_only_what_is_asked
+    status: ใช้งานในโค้ด
+  - id: FL-056
+    name: ดูข้อเสนอ role
+    actor: บริการอื่น
+    trigger: ดูคิวข้อเสนอ
+    steps:
+    - ตรวจสิทธิ์อ่าน
+    - กรองตามงาน role หรือสถานะรีวิว
+    - คืนรายการ
+    result: ได้รายการข้อเสนอ
+    exceptions:
+    - ไม่มี token หรือ token ไม่ผ่าน → 401 unauthenticated
+    - ไม่มีสิทธิ์ → 403 (scope_insufficient หรือเหตุผลจากจุดตัดสินสิทธิ์); ต้องอนุมัติก่อน → 409 require_approval
+    details:
+    - แบ่งหน้า offset, limit 1-500 ค่าเริ่มต้น 200
+    rules: []
+    data:
+    - tasks.task_role_suggestions (อ่าน)
+    screens: []
+    api:
+    - GET /v1/task-role-suggestions
+    code:
+    - services/tasks/tasks_api/app.py::list_role_suggestions
+    tests:
+    - tests/test_tasks_relations.py::test_role_suggestions_upsert_review_and_compare_and_set
+    status: ใช้งานในโค้ด
+  - id: FL-057
+    name: ให้งานรองานอื่น (dependency)
+    actor: บริการอื่นและ AI agent
+    trigger: ระบุว่างานนี้ต้องรองานเลขไหน
+    steps:
+    - ตรวจ tasks.link:write
+    - หางานเป้าหมายจากเลขงาน
+    - เพิ่ม dependency
+    - เขียน outbox dependency-added และ audit
+    result: ตอบ created หรือ unchanged
+    exceptions:
+    - ไม่มี token หรือ token ไม่ผ่าน → 401 unauthenticated
+    - ไม่มี scope/สิทธิ์เขียน → 403; ต้องอนุมัติ → 409 require_approval
+    - ปิดสวิตช์การเขียนอยู่ → 503 writes_disabled
+    - ไม่พบงาน หรือไม่มีสิทธิ์อ่านงานนั้น → 404 not_found
+    - ไม่มีงานเป้าหมายหรือรอตัวเอง → 422 invalid_dependency
+    details:
+    - 'ชนิด: finish_to_start, start_to_start, finish_to_finish, start_to_finish'
+    - หนึ่งคู่งานมีได้หนึ่งรายการ (ส่งชนิดใหม่ไม่เปลี่ยน)
+    - ไม่ตรวจการรอวนเป็นวง
+    - ไม่มี route ลบ
+    - 'MCP: tasks.depend'
+    rules: []
+    data:
+    - tasks.task_dependencies (เขียน)
+    - tasks.outbox (เขียน)
+    - platform.audit_events (เขียน)
+    - platform.executions (เขียน)
+    screens: []
+    api:
+    - PUT /v1/tasks/{task_id}/dependencies
+    code:
+    - services/tasks/tasks_api/app.py::add_dependency
+    - services/mcp/empire_mcp/server.py::tasks_depend
+    tests:
+    - tests/test_tasks_relations.py::test_dependencies_are_idempotent_and_validated
+    - tests/test_mcp.py::test_dependency_tools_make_a_task_wait
+    status: ใช้งานในโค้ด
+  - id: FL-058
+    name: ดูรายการ dependency
+    actor: บริการอื่นและ AI agent
+    trigger: ดูว่างานไหนรองานไหน
+    steps:
+    - ตรวจสิทธิ์อ่าน
+    - กรองตามเลขงาน
+    - คืนรายการ
+    result: ได้รายการ dependency
+    exceptions:
+    - ไม่มี token หรือ token ไม่ผ่าน → 401 unauthenticated
+    - ไม่มีสิทธิ์ → 403 (scope_insufficient หรือเหตุผลจากจุดตัดสินสิทธิ์); ต้องอนุมัติก่อน → 409 require_approval
+    details:
+    - แบ่งหน้า offset, limit 1-500 ค่าเริ่มต้น 200
+    - 'MCP: tasks.dependencies'
+    rules: []
+    data:
+    - tasks.task_dependencies (อ่าน)
+    screens: []
+    api:
+    - GET /v1/task-dependencies
+    code:
+    - services/tasks/tasks_api/app.py::list_dependencies
+    - services/mcp/empire_mcp/server.py::tasks_dependencies
+    tests:
+    - tests/test_tasks_relations.py::test_dependencies_are_idempotent_and_validated
+    status: ใช้งานในโค้ด
+- id: M07
+  name: Catalog กลาง
+  purpose: หมวดชีวิต คุณค่า และนิยามตัวชี้วัดที่ทุกระบบใช้ร่วม
+  flows:
+  - id: FL-059
+    name: ดูหมวดและคุณค่า
+    actor: บริการอื่นและ AI agent
+    trigger: ขอรายการ concept
+    steps:
+    - ตรวจ catalog.concept:read
+    - กรองตาม kind และ status
+    - คืนรายการ
+    result: ได้รายการ concept
+    exceptions:
+    - ไม่มี token หรือ token ไม่ผ่าน → 401 unauthenticated
+    - ไม่มีสิทธิ์อ่าน → 404 not_found
+    details:
+    - 'kind: domain, value'
+    - 'status: active, merged, split, retired'
+    - 'MCP: catalog.concepts'
+    - 'ฐานข้อมูล: graph.catalog_list_concepts ใน services/graph/migrations/2006_catalog.sql'
+    rules: []
+    data:
+    - graph.concepts (อ่าน)
+    screens: []
+    api:
+    - GET /v1/catalog/concepts
+    code:
+    - services/tasks/tasks_api/catalog.py::list_concepts
+    - services/mcp/empire_mcp/server.py::catalog_concepts
+    tests:
+    - tests/test_catalog_api.py::test_concept_lifecycle_over_http
+    - tests/test_catalog_api.py::test_scopes_are_checked_before_the_database
+    status: ใช้งานในโค้ด
+  - id: FL-060
+    name: สร้างหมวดหรือคุณค่า
+    actor: เจ้าของ
+    trigger: เพิ่ม concept ใหม่
+    steps:
+    - ตรวจ catalog.concept:write
+    - ตรวจ slug และ parent
+    - สร้าง concept และ node ในกราฟ
+    - บันทึก revision, เวอร์ชันหมวด และ audit
+    result: ได้ concept ใหม่ (201)
+    exceptions:
+    - ไม่มี token หรือ token ไม่ผ่าน → 401 unauthenticated
+    - ไม่มี scope/สิทธิ์ → 403
+    - ต้องอนุมัติ → 409 require_approval (รหัสอนุมัติส่งทาง X-Empire-Approval)
+    - ข้อมูลผิด → 422
+    - มีแล้ว → 409 exists
+    - parent ใช้ไม่ได้ → 422 parent_not_allowed / parent_not_active / parent_cycle / parent_too_deep
+    details:
+    - slug a-z0-9- ยาว 2-41 ขึ้นต้นด้วยตัวอักษร; label 1-200; description ≤4000; note 1-2000 บังคับ
+    - 'ฐานข้อมูล: graph.catalog_create_concept ใน services/graph/migrations/2006_catalog.sql'
+    rules: []
+    data:
+    - graph.concepts (อ่าน/เขียน)
+    - platform.executions (เขียน)
+    - platform.audit_events (เขียน)
+    - platform.authorization_decisions (เขียน)
+    screens: []
+    api:
+    - POST /v1/catalog/concepts
+    code:
+    - services/tasks/tasks_api/catalog.py::create_concept
+    tests:
+    - tests/test_catalog.py::test_create_domain_writes_node_version_and_audited_revision
+    - tests/test_catalog_api.py::test_concept_lifecycle_over_http
+    - tests/test_catalog_api.py::test_non_admin_gets_403
+    status: ใช้งานในโค้ด
+  - id: FL-061
+    name: แก้ชื่อหรือคำอธิบาย concept
+    actor: เจ้าของ
+    trigger: แก้ concept
+    steps:
+    - ตรวจ catalog.concept:write
+    - รับเฉพาะช่องที่ส่ง
+    - อัปเดตและบันทึก revision
+    result: concept มีค่าใหม่ โดย URN และเส้นเชื่อมเดิมไม่เปลี่ยน
+    exceptions:
+    - ไม่มี token หรือ token ไม่ผ่าน → 401 unauthenticated
+    - ไม่มี scope/สิทธิ์ → 403
+    - ต้องอนุมัติ → 409 require_approval (รหัสอนุมัติส่งทาง X-Empire-Approval)
+    - ข้อมูลผิด → 422
+    - ไม่พบ → 404
+    - แก้ parent ของตัวที่ไม่ active → 409 not_active
+    details:
+    - ส่ง parent เป็น null = ถอด parent
+    - note บังคับเฉพาะเมื่อเปลี่ยน parent
+    - 'ฐานข้อมูล: graph.catalog_update_concept ใน services/graph/migrations/2006_catalog.sql'
+    rules: []
+    data:
+    - graph.concepts (อ่าน/เขียน)
+    - platform.executions (เขียน)
+    - platform.audit_events (เขียน)
+    - platform.authorization_decisions (เขียน)
+    screens: []
+    api:
+    - PATCH /v1/catalog/concepts/{kind}/{slug}
+    code:
+    - services/tasks/tasks_api/catalog.py::update_concept
+    tests:
+    - tests/test_catalog.py::test_rename_keeps_urn_edges_and_version
+    status: ใช้งานในโค้ด
+  - id: FL-062
+    name: รวม concept เข้ากับอีกตัว
+    actor: เจ้าของ
+    trigger: สั่ง merge
+    steps:
+    - ตรวจสิทธิ์ admin
+    - ตรวจต้นทางและปลายทาง
+    - ทำต้นทางเป็น merged พร้อม alias ไปปลายทาง
+    - ย้ายตัวชี้วัดที่เกี่ยวข้อง
+    - บันทึก revision
+    result: ข้อมูลเดิมชี้ไปตัวปลายทาง
+    exceptions:
+    - ไม่มี token หรือ token ไม่ผ่าน → 401 unauthenticated
+    - ไม่มี scope/สิทธิ์ → 403
+    - ต้องอนุมัติ → 409 require_approval (รหัสอนุมัติส่งทาง X-Empire-Approval)
+    - ข้อมูลผิด → 422
+    - ปลายทางคือต้นทาง → 422 same_target
+    - ปลายทางไม่ active → 409 target_not_active
+    - ตัว unclassified แตะไม่ได้ → 409 protected_concept; ไม่ active → 409 not_active; มีลูก active → 409 has_children
+    details:
+    - ใช้สิทธิ์ catalog.concept:admin
+    - 'body: into, note'
+    - 'ฐานข้อมูล: graph.catalog_merge ใน services/graph/migrations/2006_catalog.sql'
+    rules: []
+    data:
+    - graph.concepts (อ่าน/เขียน)
+    - platform.executions (เขียน)
+    - platform.audit_events (เขียน)
+    - platform.authorization_decisions (เขียน)
+    - graph.metric_definitions (เขียน)
+    screens: []
+    api:
+    - POST /v1/catalog/concepts/{kind}/{slug}/merge
+    code:
+    - services/tasks/tasks_api/catalog.py::merge_concept
+    tests:
+    - tests/test_catalog.py::test_merge_aliases_one_hop_and_refuses_inactive_target
+    - tests/test_catalog.py::test_concurrent_opposite_merges
+    status: ใช้งานในโค้ด
+  - id: FL-063
+    name: แตก concept เป็นหลายตัว
+    actor: เจ้าของ
+    trigger: สั่ง split
+    steps:
+    - ตรวจสิทธิ์ admin
+    - ตรวจปลายทาง 2-20 ตัว
+    - ย้ายตัวชี้วัดตาม metric_moves
+    - ทำต้นทางเป็น split; ลิงก์ของใหม่ที่อ้างตัวเดิมไปอยู่ unclassified รอรีวิว
+    result: concept เดิมถูกแทนด้วยหลายตัว
+    exceptions:
+    - ไม่มี token หรือ token ไม่ผ่าน → 401 unauthenticated
+    - ไม่มี scope/สิทธิ์ → 403
+    - ต้องอนุมัติ → 409 require_approval (รหัสอนุมัติส่งทาง X-Empire-Approval)
+    - ข้อมูลผิด → 422
+    - ปลายทางน้อยกว่า 2 → 422
+    - ตัวชี้วัดยังผูกอยู่และไม่ระบุปลายทาง → 409 metrics_depend
+    - metric_moves ผิด → 422
+    - ตัว unclassified แตะไม่ได้ → 409 protected_concept; ไม่ active → 409 not_active; มีลูก active → 409 has_children
+    details:
+    - ใช้สิทธิ์ catalog.concept:admin
+    - ตัวชี้วัดที่ผู้สั่งมองไม่เห็นรายงานเป็นจำนวน hidden_dependencies
+    - 'ฐานข้อมูล: graph.catalog_split ใน services/graph/migrations/2006_catalog.sql'
+    rules: []
+    data:
+    - graph.concepts (อ่าน/เขียน)
+    - platform.executions (เขียน)
+    - platform.audit_events (เขียน)
+    - platform.authorization_decisions (เขียน)
+    - graph.metric_definitions (เขียน)
+    screens: []
+    api:
+    - POST /v1/catalog/concepts/{kind}/{slug}/split
+    code:
+    - services/tasks/tasks_api/catalog.py::split_concept
+    tests:
+    - tests/test_catalog.py::test_split_falls_back_to_unclassified_and_review_lists_requested
+    - tests/test_catalog.py::test_a_split_target_cannot_leave_active
+    status: ใช้งานในโค้ด
+  - id: FL-064
+    name: เลิกใช้ concept
+    actor: เจ้าของ
+    trigger: สั่ง retire
+    steps:
+    - ตรวจสิทธิ์ admin
+    - ย้ายตัวชี้วัดตาม metric_moves
+    - ตั้งสถานะ retired
+    - บันทึก revision
+    result: concept ใช้ต่อไม่ได้
+    exceptions:
+    - ไม่มี token หรือ token ไม่ผ่าน → 401 unauthenticated
+    - ไม่มี scope/สิทธิ์ → 403
+    - ต้องอนุมัติ → 409 require_approval (รหัสอนุมัติส่งทาง X-Empire-Approval)
+    - ข้อมูลผิด → 422
+    - ตัวชี้วัดยังผูกอยู่ → 409 metrics_depend
+    - ตัว unclassified แตะไม่ได้ → 409 protected_concept; ไม่ active → 409 not_active; มีลูก active → 409 has_children
+    details:
+    - ใช้สิทธิ์ catalog.concept:admin
+    - 'body: note, metric_moves'
+    - 'ฐานข้อมูล: graph.catalog_retire ใน services/graph/migrations/2006_catalog.sql'
+    rules: []
+    data:
+    - graph.concepts (อ่าน/เขียน)
+    - platform.executions (เขียน)
+    - platform.audit_events (เขียน)
+    - platform.authorization_decisions (เขียน)
+    - graph.metric_definitions (เขียน)
+    screens: []
+    api:
+    - POST /v1/catalog/concepts/{kind}/{slug}/retire
+    code:
+    - services/tasks/tasks_api/catalog.py::retire_concept
+    tests:
+    - tests/test_catalog.py::test_retire_and_merge_move_metrics
+    - tests/test_catalog.py::test_unclassified_cannot_be_merged_split_or_retired
+    - tests/test_catalog_api.py::test_dependencies_and_moves_over_http
+    status: ใช้งานในโค้ด
+  - id: FL-065
+    name: ดูรายการตัวชี้วัด
+    actor: บริการอื่นและ AI agent
+    trigger: ขอรายการ metric definition
+    steps:
+    - ตรวจ catalog.metric-definition:read
+    - กรอง domain และ kind
+    - ซ่อนนิยามที่ผู้เรียกอ่านต้นทางไม่ได้
+    - คืนรายการ
+    result: ได้นิยามตัวชี้วัดที่มองเห็นได้
+    exceptions:
+    - ไม่มี token หรือ token ไม่ผ่าน → 401 unauthenticated
+    - ไม่มีสิทธิ์อ่าน → 404 not_found
+    details:
+    - นิยามที่ classification ไม่ใช่ public/internal ต้องมีสิทธิ์อ่านของ cell ต้นทาง
+    - 'MCP: catalog.metrics'
+    - 'ฐานข้อมูล: graph.catalog_list_metrics ใน services/graph/migrations/2006_catalog.sql'
+    rules: []
+    data:
+    - graph.metric_definitions (อ่าน)
+    screens: []
+    api:
+    - GET /v1/catalog/metrics
+    code:
+    - services/tasks/tasks_api/catalog.py::list_metrics
+    - services/mcp/empire_mcp/server.py::catalog_metrics
+    tests:
+    - tests/test_catalog.py::test_protected_definitions_are_hidden
+    status: ใช้งานในโค้ด
+  - id: FL-066
+    name: ดูตัวชี้วัดหนึ่งตัว
+    actor: บริการอื่น
+    trigger: ขอนิยามตาม key
+    steps:
+    - ตรวจสิทธิ์อ่าน
+    - ตรวจว่าเห็นนิยามนี้ได้
+    - คืนนิยาม
+    result: ได้นิยามพร้อมเวอร์ชัน
+    exceptions:
+    - ไม่มี token หรือ token ไม่ผ่าน → 401 unauthenticated
+    - ไม่มีหรือไม่มีสิทธิ์ → 404 (คำตอบเดียวกัน)
+    details:
+    - key รูป cell.name ยาวไม่เกิน 80
+    - 'ฐานข้อมูล: graph.catalog_get_metric ใน services/graph/migrations/2006_catalog.sql'
+    rules: []
+    data:
+    - graph.metric_definitions (อ่าน)
+    screens: []
+    api:
+    - GET /v1/catalog/metrics/{key}
+    code:
+    - services/tasks/tasks_api/catalog.py::get_metric
+    tests:
+    - tests/test_catalog_api.py::test_metric_put_over_http
+    - tests/test_catalog_api.py::test_key_prefix_refusal_does_not_reveal_hidden_keys
+    status: ใช้งานในโค้ด
+  - id: FL-067
+    name: บันทึกนิยามตัวชี้วัด
+    actor: เจ้าของและบริการอื่น
+    trigger: สร้างหรือแก้นิยาม (PUT ทั้งก้อน)
+    steps:
+    - ตรวจ catalog.metric-definition:write และสิทธิ์อ่านต้นทาง
+    - ตรวจ if_version ถ้ามีอยู่แล้ว
+    - ตรวจแหล่งข้อมูล หน่วย การรวมค่า เกณฑ์ และการกันนับซ้ำ
+    - บันทึก revision และ audit
+    result: ได้นิยามเวอร์ชันใหม่
+    exceptions:
+    - ไม่มี token หรือ token ไม่ผ่าน → 401 unauthenticated
+    - ไม่มี scope/สิทธิ์ → 403
+    - ต้องอนุมัติ → 409 require_approval (รหัสอนุมัติส่งทาง X-Empire-Approval)
+    - ข้อมูลผิด → 422
+    - อ่านต้นทางไม่ได้ → 404
+    - มีอยู่แล้วและ if_version ไม่ตรง → 409 version_conflict
+    - 422 เช่น unknown_source, key_cell_mismatch, domain_not_active, classification_below_source, aggregation_not_allowed, dedupe_required, invalid_threshold
+    details:
+    - criteria ≤20; unit ≤20; status active/retired; replaced_by
+    - read_permission ที่ส่งมาถูกละไว้ ใช้ค่าจากทะเบียนแหล่งข้อมูล
+    - classification เป็น null = คงค่าเดิม
+    - 'ฐานข้อมูล: graph.catalog_put_metric ใน services/graph/migrations/2006_catalog.sql'
+    - 'ฐานข้อมูล: graph.store_metric ใน services/graph/migrations/2006_catalog.sql'
+    rules: []
+    data:
+    - graph.metric_definitions (เขียน)
+    - platform.audit_events (เขียน)
+    screens: []
+    api:
+    - PUT /v1/catalog/metrics/{key}
+    code:
+    - services/tasks/tasks_api/catalog.py::put_metric
+    tests:
+    - tests/test_catalog.py::test_metric_version_and_if_version
+    - tests/test_catalog.py::test_aggregation_scale_and_threshold_rules
+    - tests/test_catalog.py::test_source_register_rules
+    status: ใช้งานในโค้ด
+  - id: FL-068
+    name: ดูคิวลิงก์ที่รอจัดหมวด
+    actor: เจ้าของและ AI agent
+    trigger: เปิดรายการที่ต้องรีวิว
+    steps:
+    - ตรวจ catalog.concept:read
+    - หาลิงก์ที่ไปอยู่ unclassified หรืออ้าง concept ที่ถูกแตก
+    - แสดงเฉพาะรายการที่ผู้เรียกมองเห็น
+    result: รู้ว่าต้องจัดหมวดอะไรใหม่
+    exceptions:
+    - ไม่มี token หรือ token ไม่ผ่าน → 401 unauthenticated
+    - ไม่มีสิทธิ์อ่าน → 404 not_found
+    details:
+    - 'MCP: catalog.review'
+    - 'ฐานข้อมูล: graph.catalog_review ใน services/graph/migrations/2006_catalog.sql'
+    rules: []
+    data:
+    - graph.edges (อ่าน)
+    - graph.concepts (อ่าน)
+    screens: []
+    api:
+    - GET /v1/catalog/review
+    code:
+    - services/tasks/tasks_api/catalog.py::review
+    - services/mcp/empire_mcp/server.py::catalog_review
+    tests:
+    - tests/test_catalog_api.py::test_review_lists_serves_value_to_a_split_value
+    - tests/test_catalog.py::test_review_and_snapshots_follow_visibility
+    status: ใช้งานในโค้ด
+  - id: FL-069
+    name: ดูประวัติเวอร์ชันของหมวด
+    actor: เจ้าของ
+    trigger: ดูว่าหมวดเปลี่ยนเมื่อไร
+    steps:
+    - ตรวจ catalog.concept:read
+    - อ่านเวอร์ชันและ snapshot
+    - กรองรายการที่มองไม่เห็น
+    result: ได้รายการเวอร์ชันพร้อมหมายเหตุ
+    exceptions:
+    - ไม่มี token หรือ token ไม่ผ่าน → 401 unauthenticated
+    - ไม่มีสิทธิ์อ่าน → 404 not_found
+    details:
+    - snapshot นับลิงก์ unclassified ณ ตอนนั้น
+    - 'ฐานข้อมูล: graph.catalog_versions ใน services/graph/migrations/2006_catalog.sql'
+    rules: []
+    data:
+    - graph.taxonomy_versions (อ่าน)
+    screens: []
+    api:
+    - GET /v1/catalog/versions
+    code:
+    - services/tasks/tasks_api/catalog.py::versions
+    tests:
+    - tests/test_catalog_api.py::test_concept_lifecycle_over_http
+    status: ใช้งานในโค้ด
+- id: M08
+  name: กราฟและเหตุการณ์
+  purpose: ส่งเหตุการณ์จาก outbox เข้า Empire Graph และอ่านความเชื่อมโยง
+  flows:
+  - id: FL-070
+    name: ส่งเหตุการณ์ของงานเข้ากราฟ
+    actor: ระบบตั้งเวลา
+    trigger: Railway cron tasks-publisher (5 * * * * ชั่วโมงละครั้ง) รัน empire-publish --batch 1000
+    steps:
+    - หยิบแถว outbox ที่ยังไม่ส่งและถึงเวลา เรียงตามเวลา (ล็อกแบบข้ามแถวที่ถูกใช้)
+    - ส่งเข้า graph ทีละรายการ
+    - 'สำเร็จ: ตั้ง published_at; ล้ม: นับ attempts และเลื่อนเวลาลองใหม่'
+    - ส่ง heartbeat tasks-publisher และพิมพ์ผล
+    result: กราฟตามทันการเปลี่ยนแปลงของงาน
+    exceptions:
+    - ส่งบางรายการไม่สำเร็จ → ลองใหม่ห่างขึ้นแบบยกกำลังสอง สูงสุด 600 วินาที และออกรหัส 1
+    - ตั้งค่าฐานข้อมูลผิดหรือระบบล้ม → heartbeat ไม่ ok
+    details:
+    - ส่งอย่างน้อยหนึ่งครั้ง กราฟตัดซ้ำด้วย event id
+    - batch ค่าเริ่มต้น 100 (cron ใช้ 1000)
+    - มีโหมด --loop SECONDS (entrypoint ค่าเริ่มต้น 5) พร้อม /health เมื่อมี PORT
+    - บทบาท tasks_publisher อ่าน outbox; บทบาท graph_api เขียนกราฟ
+    rules: []
+    data:
+    - tasks.outbox (อ่าน/เขียน)
+    - graph.inbox (เขียน)
+    - graph.nodes (เขียน)
+    - graph.edges (เขียน)
+    screens: []
+    api: []
+    code:
+    - services/tasks/tasks_api/publisher.py::publish
+    - services/tasks/tasks_api/publisher.py::main
+    - services/tasks/tasks_api/publisher.py::run_loop
+    - services/graph/graph_service/consumer.py::GraphConsumer
+    tests:
+    - tests/test_graph.py::test_task_created_through_the_api_appears_in_the_graph
+    - tests/test_graph.py::test_graph_outage_does_not_stop_tasks_and_catch_up_is_exact
+    - tests/test_graph.py::test_redelivery_after_a_crash_is_a_no_op
+    - tests/test_tasks_publisher_heartbeat.py::test_single_run_reports_outcome
+    status: ใช้งานในโค้ด
+  - id: FL-071
+    name: รับเหตุการณ์จากบริการอื่นเข้ากราฟ
+    actor: บริการอื่น
+    trigger: cell ส่งเหตุการณ์ของตัวเองผ่าน HTTP
+    steps:
+    - ตรวจ token audience graph-api และ scope graph.<cell>:write
+    - ตรวจ workspace และว่า subject เป็นของ cell ตาม type
+    - ตัดรายการซ้ำ และไม่ให้เวอร์ชันเก่าทับใหม่
+    - อัปเดต node/edge และบันทึก correlation
+    result: กราฟสะท้อนข้อมูลของ cell; ตอบ outcome
+    exceptions:
+    - ไม่มี token หรือ token ไม่ผ่าน → 401 unauthenticated
+    - workspace ไม่ตรง → 403 workspace_mismatch
+    - subject นอก cell → 403 subject_outside_cell
+    - ไม่มีสิทธิ์ → 403
+    - ฐานข้อมูลเห็นว่านอก cell (รวม alias) → 403 outside_cell
+    - เหตุการณ์ผิดรูป → 422 invalid_event
+    details:
+    - type รูป cell.x.y; subject empire:<cell>:... ≤300; version ค่าเริ่มต้น 1; classification ค่าเริ่มต้น internal
+    - outcome เช่น node, edge, stale, duplicate, deleted, rejected_relation, ignored
+    - ข้อมูล restricted ไม่เก็บ label
+    - 'ฐานข้อมูล: graph.ingest_cell_event ใน services/graph/migrations/2004_cell_ingest.sql'
+    rules: []
+    data:
+    - graph.inbox (เขียน)
+    - graph.nodes (เขียน)
+    - graph.edges (เขียน)
+    - platform.authorization_decisions (เขียน)
+    screens: []
+    api:
+    - POST /v1/graph/events
+    code:
+    - services/platform/platform_api/routes.py::ingest
+    tests:
+    - tests/test_platform_http.py::test_publisher_delivers_events_into_its_own_namespace
+    - tests/test_platform_http.py::test_publisher_cannot_write_another_cells_namespace
+    - tests/test_platform_http.py::test_alias_into_another_cell_is_refused
+    - tests/test_platform_http.py::test_malformed_events_are_client_errors
+    - tests/test_platform_http.py::test_events_for_another_workspace_or_without_permission_are_refused
+    - tests/test_graph.py::test_older_event_for_a_new_subject_never_overwrites_a_concurrent_newer_one
+    status: ใช้งานในโค้ด
+  - id: FL-072
+    name: ดูสิ่งที่เชื่อมกับรายการหนึ่งในกราฟ
+    actor: บริการอื่นและ AI agent
+    trigger: ขอเพื่อนบ้านของ URN
+    steps:
+    - ตรวจ graph.query:read
+    - หา node ตาม URN (ตาม alias)
+    - คืนเฉพาะ node/edge ที่ผู้เรียกมีสิทธิ์เห็น
+    result: ได้รายการสิ่งที่เชื่อมกัน
+    exceptions:
+    - ไม่มี token หรือ token ไม่ผ่าน → 401 unauthenticated
+    - token ไม่มี scope → 403 scope_insufficient
+    details:
+    - 'ยังไม่ถูก serve: ไม่มี console script, service ใน Railway หรือ entrypoint สำหรับ graph API'
+    - limit 1-500 ค่าเริ่มต้น 100
+    - ข้อมูลลับถูกซ่อน; restricted ต้องมีการยินยอมด้วย
+    - 'MCP: graph.neighbors'
+    rules: []
+    data:
+    - graph.nodes (อ่าน)
+    - graph.edges (อ่าน)
+    - graph.consents (อ่าน)
+    screens: []
+    api:
+    - GET /v1/graph/neighbors
+    code:
+    - services/graph/graph_service/app.py::neighbors
+    - services/mcp/empire_mcp/server.py::graph_neighbors
+    tests:
+    - tests/test_graph.py::test_restricted_and_confidential_neighbors_stay_hidden
+    - tests/test_graph.py::test_agent_sees_only_what_its_delegation_allows
+    - tests/test_graph.py::test_other_workspace_sees_nothing
+    status: ปิดไว้ / รอเงื่อนไข
+  - id: FL-073
+    name: ค้นในกราฟ
+    actor: บริการอื่นและ AI agent
+    trigger: ค้นด้วยคำ
+    steps:
+    - ตรวจ graph.query:read
+    - ค้นจากชื่อ node
+    - คืนเฉพาะที่มีสิทธิ์เห็น
+    result: ได้รายการ node
+    exceptions:
+    - ไม่มี token หรือ token ไม่ผ่าน → 401 unauthenticated
+    - token ไม่มี scope → 403 scope_insufficient
+    details:
+    - 'ยังไม่ถูก serve: ไม่มี console script, service ใน Railway หรือ entrypoint สำหรับ graph API'
+    - q 1-200; limit 1-200 ค่าเริ่มต้น 50
+    - 'MCP: graph.search'
+    rules: []
+    data:
+    - graph.nodes (อ่าน)
+    screens: []
+    api:
+    - GET /v1/graph/search
+    code:
+    - services/graph/graph_service/app.py::search
+    - services/mcp/empire_mcp/server.py::graph_search
+    tests:
+    - tests/test_graph.py::test_other_workspace_sees_nothing
+    status: ปิดไว้ / รอเงื่อนไข
+  - id: FL-074
+    name: ยินยอมให้เชื่อมข้อมูลหวงห้าม
+    actor: เจ้าของ
+    trigger: อนุญาตให้ความสัมพันธ์กับรายการ restricted ถูกเห็น
+    steps:
+    - ตรวจว่าเป็นคนเรียกเอง ไม่ผ่าน delegation
+    - ตรวจสิทธิ์ <cell>.<type>:write
+    - บันทึกการยินยอมพร้อมวันหมดอายุ
+    result: เส้นเชื่อม restricted นั้นมองเห็นได้ (201)
+    exceptions:
+    - ไม่มี token หรือ token ไม่ผ่าน → 401 unauthenticated
+    - เป็น agent/delegation หรือไม่มีสิทธิ์เขียน → 403 no_permission
+    details:
+    - 'ยังไม่ถูก serve: ไม่มี console script, service ใน Railway หรือ entrypoint สำหรับ graph API'
+    - ระบุ relation, subject_urn, expires_at
+    - ไม่มี route ถอนการยินยอม
+    rules: []
+    data:
+    - graph.consents (เขียน)
+    screens: []
+    api:
+    - POST /v1/graph/consents
+    code:
+    - services/graph/graph_service/app.py::grant_consent
+    tests:
+    - tests/test_graph.py::test_restricted_edge_needs_consent_even_with_permission
+    - tests/test_graph.py::test_agents_and_delegated_callers_cannot_grant_consent
+    status: ปิดไว้ / รอเงื่อนไข
+- id: M09
+  name: MCP สำหรับ AI agent
+  purpose: ทางให้ AI เรียกความสามารถด้านงานและ catalog
+  flows:
+  - id: FL-075
+    name: เชื่อม AI กับ MCP บนเครื่อง (stdio)
+    actor: AI agent
+    trigger: โปรแกรม AI เปิด empire-mcp
+    steps:
+    - อ่าน token จาก EMPIRE_TOKEN
+    - ประกาศรายการ tool
+    - รับคำสั่ง tool และปฏิเสธ argument ที่ไม่รู้จัก
+    - เรียก API ด้วย channel mcp และ correlation id แล้วคืนผล
+    result: agent ทำงานได้ตามสิทธิ์ของ token
+    exceptions:
+    - argument เกินหรือผิด → invalid_arguments
+    - 'API ตอบผิดพลาด → ข้อความสั้นแบบ <status>: <คำ> ไม่มีข้อความจากต้นทาง'
+    details:
+    - 'tools: tasks.list, get, get_many, create, update, complete, link, depend, dependencies; catalog.concepts, metrics, review; graph.search, neighbors'
+    - EMPIRE_TASKS_API ค่าเริ่มต้น http://127.0.0.1:3601, EMPIRE_GRAPH_API :3602
+    - tool ไม่รับ argument ด้านตัวตน
+    - ไม่มี tool ลบหรือ archive; catalog อ่านอย่างเดียว
+    rules: []
+    data: []
+    screens: []
+    api: []
+    code:
+    - services/mcp/empire_mcp/server.py::build_server
+    - services/mcp/empire_mcp/server.py::main
+    - services/mcp/empire_mcp/server.py::StrictMCPServer
+    tests:
+    - tests/test_mcp.py::test_end_to_end_task_from_mcp_to_graph
+    - tests/test_mcp.py::test_identity_arguments_are_rejected_not_ignored
+    - tests/test_mcp.py::test_mcp_and_api_reach_the_same_decisions
+    - tests/test_mcp_errors.py::test_tool_errors_never_carry_upstream_text
+    status: ใช้งานในโค้ด
+  - id: FL-076
+    name: เชื่อม AI ระยะไกลผ่าน MCP ที่ host
+    actor: AI agent
+    trigger: เรียก /mcp ด้วย token จาก Clerk
+    steps:
+    - ไม่มี token ได้ 401 พร้อมที่อยู่ metadata ของ resource
+    - ตรวจ token กับ Clerk (มี cache)
+    - จับคู่ subject กับตัวตนใน platform จาก allowlist
+    - ออก token อายุสั้นต่อการเรียกหนึ่งครั้งแล้วเรียก API
+    result: agent บนเว็บ/มือถือใช้ tool ได้
+    exceptions:
+    - token ผิดหรือหมดอายุ → 401
+    - subject ไม่อยู่ใน allowlist → 403 insufficient_access
+    - ลองผิดเกิน 30 ครั้ง/นาทีต่อ IP → 429 Retry-After 60
+    details:
+    - 'เลิกใช้แล้ว: runbook ระบุว่าไม่เคย deploy และถูกแทนด้วย Cloudflare Worker ใน repo อื่น'
+    - cache ผลผ่านไม่เกิน 60 วินาที ผลไม่ผ่าน 15 วินาที; token ยาวไม่เกิน 4096
+    - EMPIRE_MCP_SUBJECTS ว่าง = ไม่มีใครใช้ได้; จำกัด client ได้ด้วย EMPIRE_MCP_ALLOWED_CLIENTS
+    - token ที่ออกให้ API อายุ 300 วินาที
+    rules: []
+    data: []
+    screens: []
+    api: []
+    code:
+    - services/mcp/empire_mcp/hosted.py::ClerkTokenVerifier
+    - services/mcp/empire_mcp/hosted.py::AllowlistMiddleware
+    - services/mcp/empire_mcp/hosted.py::RateLimitMiddleware
+    - services/mcp/empire_mcp/hosted.py::main
+    tests:
+    - tests/test_remote_mcp.py::test_unauthenticated_mcp_request_gets_401_pointing_at_resource_metadata
+    - tests/test_remote_mcp.py::test_mapped_subject_lists_and_creates_with_attribution
+    - tests/test_remote_mcp.py::test_failed_attempts_are_rate_limited_per_ip
+    - tests/test_remote_mcp.py::test_mcp_token_cannot_delete_or_archive
+    status: ปิดไว้ / รอเงื่อนไข
+  - id: FL-077
+    name: ตรวจว่าเชื่อม Clerk ได้
+    actor: ผู้ดูแลระบบ
+    trigger: รัน empire-mcp-http --check-clerk
+    steps:
+    - อ่าน CLERK_SECRET_KEY จาก environment
+    - ยิง token ปลอมไปที่ path ตรวจ token
+    - พิมพ์ผลโดยไม่พิมพ์กุญแจ
+    result: รู้ว่า path และกุญแจใช้งานได้
+    exceptions:
+    - ไม่มีกุญแจ → ออกรหัส 2
+    details:
+    - ใช้กับ hosted MCP ที่เลิกใช้แล้ว
+    rules: []
+    data: []
+    screens: []
+    api: []
+    code:
+    - services/mcp/empire_mcp/hosted.py::check_clerk
+    - services/mcp/empire_mcp/hosted.py::main
+    tests:
+    - tests/test_remote_mcp.py::test_check_clerk_reports_paths_without_the_key
+    status: ปิดไว้ / รอเงื่อนไข
+- id: M10
+  name: งานตั้งเวลาและการซิงก์
+  purpose: งานที่รันเองเพื่อสร้างรอบงาน ดึงงานค้างจากภายนอก และกระทบยอดเงิน
+  flows:
+  - id: FL-078
+    name: สร้างรอบงานทำซ้ำทุกคืน
+    actor: ระบบตั้งเวลา
+    trigger: Railway cron recurring-gen (15 17 * * * UTC = 00:15 เวลาไทย) รัน empire-recurring
+    steps:
+    - ดึงงานทั้งหมดรวม archive ทีละหน้า
+    - เลือกงานแม่ที่มีกฎทำซ้ำ ไม่ถูก archive/ยกเลิก
+    - เรียก occurrences/generate ถึงวันนี้ (Asia/Bangkok)
+    - ส่ง heartbeat recurring-gen
+    result: งานรอบที่ถึงกำหนดถูกสร้าง รันซ้ำไม่เกิดซ้ำ
+    exceptions:
+    - ขาดหรือ token ผิดรูป → ออกรหัส 2
+    - งานแม่บางตัวล้ม → ทำตัวอื่นต่อ แล้วออกรหัส 1
+    details:
+    - มี --dry-run และ --until
+    - ต้องใช้ https และไม่ตาม redirect
+    - 'automation recurring-gen: tasks.task:read, tasks.occurrence:write'
+    - ไม่มีงานทำซ้ำ = สำเร็จ
+    rules: []
+    data:
+    - Tasks API (อ่าน/เขียน)
+    screens: []
+    api: []
+    code:
+    - src/empire_platform/recurring.py::main
+    - src/empire_platform/recurring.py::run
+    - src/empire_platform/recurring.py::recurring_parents
+    tests:
+    - tests/test_recurring.py::test_apply_posts_generate_per_parent_with_until
+    - tests/test_recurring.py::test_one_failing_parent_does_not_block_the_rest
+    - tests/test_recurring.py::test_dry_run_writes_nothing_and_previews
+    - tests/test_recurring.py::test_parents_exclude_instances_archived_cancelled
+    status: ใช้งานในโค้ด
+  - id: FL-079
+    name: ซิงก์ GitHub issue เป็นงาน
+    actor: ระบบตั้งเวลา
+    trigger: รอบ backlog-sync แหล่ง github
+    steps:
+    - ค้น issue ป้าย autopilot/backlog ที่เปิด หรือปิดใน 30 วัน
+    - รับเฉพาะผู้เปิดที่เชื่อถือได้
+    - อ่านงานเดิมด้วยกุญแจ github/<owner>/<repo>#<n>
+    - สร้างหรืออัปเดตงาน; ปิดแบบไม่ทำให้ยกเลิกและ archive
+    result: คิวงานตรงกับ issue
+    exceptions:
+    - ตั้งค่าไม่ครบ → ออกรหัส 2
+    - รายการหรือแหล่งใดล้ม → ทำส่วนอื่นต่อ ออกรหัส 1
+    - งานถูกแก้ระหว่างนั้น (412) → ข้ามไปรอบหน้า
+    - ถูกจำกัดความถี่ค้น → รอครั้งเดียว ถ้ายังไม่ได้นับ rate_limited ไม่ถือว่าผิด
+    details:
+    - cron ทุกชั่วโมง (5 * * * *) รัน empire-backlog-sync; มี --dry-run และ --sources
+    - เขียนเฉพาะช่องที่การซิงก์เป็นเจ้าของและต่างจากเดิม; priority และ due_date ตั้งตอนสร้างเท่านั้น
+    - อ่านแหล่งข้อมูลไม่เกิน 30 นาที ทั้งรอบไม่เกิน 45 นาที
+    - ส่ง heartbeat backlog-sync
+    - 'ผู้เปิดที่รับ: OWNER, MEMBER, COLLABORATOR หรือ github-actions[bot] ใน repo ที่กำหนด'
+    - P0-P3 → priority 1-4; autopilot:doing → in_progress; autopilot:blocked → blocked
+    - ใช้ GitHub App หรือ token ต่อ owner; อ่านอย่างเดียว
+    rules: []
+    data:
+    - GitHub (อ่าน)
+    - Tasks API (อ่าน/เขียน)
+    screens: []
+    api: []
+    code:
+    - src/empire_platform/backlog_sync.py::github_issues
+    - src/empire_platform/backlog_sync.py::apply
+    - src/empire_platform/backlog_sync.py::changes
+    - src/empire_platform/github_app.py::GitHubApp
+    tests:
+    - tests/test_backlog_sync.py::test_github_issue_maps_state_labels_and_priority
+    - tests/test_backlog_sync.py::test_issue_closed_as_not_planned_is_cancelled_and_archived
+    - tests/test_backlog_sync.py::test_second_run_writes_nothing_and_dry_run_never_writes
+    - tests/test_backlog_sync.py::test_source_edits_update_only_sync_fields_and_keep_owner_priority
+    status: ใช้งานในโค้ด
+  - id: FL-080
+    name: ซิงก์ error จาก Sentry เป็นงาน
+    actor: ระบบตั้งเวลา
+    trigger: รอบ backlog-sync แหล่ง sentry
+    steps:
+    - อ่าน issue ระดับ error/fatal ที่ยังไม่แก้ในช่วง 14 วัน
+    - อ่าน event แรกเพื่อหาตำแหน่งโค้ด
+    - ตัดข้อความ error และข้อมูลส่วนตัวออก
+    - สร้างหรืออัปเดตงาน sentry/<project>/<id>
+    result: มีงานแก้ error พร้อมลิงก์
+    exceptions:
+    - ตั้งค่าไม่ครบ → ออกรหัส 2
+    - รายการหรือแหล่งใดล้ม → ทำส่วนอื่นต่อ ออกรหัส 1
+    - งานถูกแก้ระหว่างนั้น (412) → ข้ามไปรอบหน้า
+    - อ่าน event ล้ม 3 ครั้งติดหรือเกิน 180 วินาที → หยุดอ่าน event รอบนั้น
+    details:
+    - cron ทุกชั่วโมง (5 * * * *) รัน empire-backlog-sync; มี --dry-run และ --sources
+    - เขียนเฉพาะช่องที่การซิงก์เป็นเจ้าของและต่างจากเดิม; priority และ due_date ตั้งตอนสร้างเท่านั้น
+    - อ่านแหล่งข้อมูลไม่เกิน 30 นาที ทั้งรอบไม่เกิน 45 นาที
+    - ส่ง heartbeat backlog-sync
+    - 'priority: fatal 2, error 3'
+    - ตำแหน่งโค้ดไม่เกิน 6 เฟรม เฉพาะ Python/Node ไฟล์ใน image
+    - title มีแค่ชนิด error กับตำแหน่ง
+    - regressed เปิดงานที่ปิดแล้วใหม่
+    rules: []
+    data:
+    - Sentry (อ่าน)
+    - Tasks API (อ่าน/เขียน)
+    screens: []
+    api: []
+    code:
+    - src/empire_platform/backlog_sync.py::sentry_items
+    - src/empire_platform/backlog_sync.py::sentry_item
+    - src/empire_platform/backlog_sync.py::sentry_places
+    tests:
+    - tests/test_backlog_sync.py::test_sentry_item_never_copies_the_exception_message
+    - tests/test_backlog_sync.py::test_sentry_item_names_the_places_in_the_projects_own_code
+    - tests/test_backlog_sync.py::test_sentry_regression_reopens_a_done_task_but_ongoing_does_not
+    status: ใช้งานในโค้ด
+  - id: FL-081
+    name: ดึงงานจากรีวิวผลลัพธ์และรีวิวเหตุขัดข้อง
+    actor: ระบบตั้งเวลา
+    trigger: รอบ backlog-sync แหล่ง files
+    steps:
+    - ค้นไฟล์ Markdown ด้วย GitHub code search
+    - ข้ามไฟล์แม่แบบ
+    - อ่านตารางการตัดสินใจหรือ action
+    - สร้างหรืออัปเดตงานต่อแถว
+    result: action จากรีวิวกลายเป็นงานในคิว
+    exceptions:
+    - ตั้งค่าไม่ครบ → ออกรหัส 2
+    - รายการหรือแหล่งใดล้ม → ทำส่วนอื่นต่อ ออกรหัส 1
+    - งานถูกแก้ระหว่างนั้น (412) → ข้ามไปรอบหน้า
+    - โหลดไฟล์ล้ม 3 ครั้งต่อชนิดต่อกลุ่ม owner → หยุดโหลดชนิดนั้น
+    details:
+    - cron ทุกชั่วโมง (5 * * * *) รัน empire-backlog-sync; มี --dry-run และ --sources
+    - เขียนเฉพาะช่องที่การซิงก์เป็นเจ้าของและต่างจากเดิม; priority และ due_date ตั้งตอนสร้างเท่านั้น
+    - อ่านแหล่งข้อมูลไม่เกิน 30 นาที ทั้งรอบไม่เกิน 45 นาที
+    - ส่ง heartbeat backlog-sync
+    - รีวิวผลลัพธ์ใช้เฉพาะสถานะ decided
+    - สถานะ action ที่ขึ้นต้น done → งาน done
+    - กุญแจ outcome-review/<id>#<แถว>, incident/<id>#<แถว>
+    rules: []
+    data:
+    - GitHub (อ่าน)
+    - Tasks API (อ่าน/เขียน)
+    screens: []
+    api: []
+    code:
+    - src/empire_platform/backlog_sync.py::file_items
+    - src/empire_platform/backlog_sync.py::outcome_review_items
+    - src/empire_platform/backlog_sync.py::incident_items
+    tests:
+    - tests/test_backlog_sync.py::test_outcome_review_rows_become_tasks_and_placeholders_do_not
+    - tests/test_backlog_sync.py::test_incident_actions_become_tasks
+    - tests/test_backlog_sync.py::test_templates_are_never_read_as_records
+    status: ใช้งานในโค้ด
+  - id: FL-082
+    name: แจ้งเตือนเจ้าของเรื่อง Sentry issue ใหม่
+    actor: ระบบตั้งเวลา
+    trigger: หลังซิงก์ เมื่อตั้ง EMPIRE_NOTIFICATIONS_API
+    steps:
+    - เลือก issue ที่เห็นครั้งแรกใน 3 วัน
+    - สร้างข้อความจากชนิด error และลิงก์
+    - ส่งเข้า notifications cell พร้อม dedupe_key ถาวร
+    result: เจ้าของได้แจ้งเตือนครั้งเดียวต่อ issue (เจ้าของคือผู้รับ)
+    exceptions:
+    - ส่งไม่ได้ (ต่อไม่ติด, 401, 403, 5xx) → หยุดรอบนี้ ลองใหม่รอบหน้า ไม่ทำให้การซิงก์ล้ม
+    details:
+    - ใหม่ไม่เกิน 10 รายการต่อรอบ
+    - fatal = critical, นอกนั้น warning
+    - ไม่ส่งข้อความ error หรือตำแหน่ง
+    - ไม่ตั้งค่า = ไม่ส่ง
+    rules: []
+    data:
+    - notifications cell (เขียน)
+    screens: []
+    api: []
+    code:
+    - src/empire_platform/backlog_sync.py::sentry_alerts
+    - src/empire_platform/backlog_sync.py::notify_sentry
+    tests:
+    - tests/test_backlog_sync.py::test_sentry_alerts_one_per_recent_issue_and_never_the_message
+    - tests/test_backlog_sync.py::test_notify_sentry_caps_new_alerts_and_stops_on_missing_scope
+    status: ปิดไว้ / รอเงื่อนไข
+  - id: FL-083
+    name: บันทึกค่าธรรมเนียม Stripe ลงบัญชีรายรับ
+    actor: ระบบตั้งเวลา
+    trigger: รอบ empire-stripe-reconcile ขั้นแรก
+    steps:
+    - อ่านแถว ledger ที่มาจาก Stripe webhook และยังไม่มี fee
+    - อ่าน balance transaction จาก Stripe
+    - เขียน fee, net, สกุลเงิน ลง notes ของแถว
+    result: ทุกรายรับมีค่าธรรมเนียมและยอดสุทธิ
+    exceptions:
+    - Stripe ยังไม่มีรายการ → fee_pending รอรอบหน้า
+    - บางแถวล้ม → ทำแถวอื่นต่อ ออกรหัส 1
+    - ตั้งค่าไม่ครบหรือ URL ไม่ใช่ https → ออกรหัส 2
+    details:
+    - cron stripe-reconcile (30 2 * * * UTC = 09:30 เวลาไทย); --dry-run อ่านอย่างเดียว
+    - รันซ้ำข้ามแถวที่มี fee แล้ว
+    rules: []
+    data:
+    - Stripe (อ่าน)
+    - crm-api ledger (อ่าน/เขียน)
+    screens: []
+    api: []
+    code:
+    - src/empire_platform/stripe_reconcile.py::record_fees
+    - src/empire_platform/stripe_reconcile.py::main
+    tests:
+    - tests/test_stripe_reconcile.py::test_fees_and_payout_are_reconciled_once
+    - tests/test_stripe_reconcile.py::test_missing_balance_transaction_waits
+    - tests/test_stripe_reconcile.py::test_main_needs_config_and_https
+    status: ใช้งานในโค้ด
+  - id: FL-084
+    name: กระทบยอดเงินโอนจาก Stripe
+    actor: ระบบตั้งเวลา
+    trigger: รอบ empire-stripe-reconcile ต่อ payout
+    steps:
+    - อ่าน payout ที่จ่ายแล้วใน 90 วันและรายการย่อย
+    - จับคู่การจ่าย คืนเงิน และ dispute กับแถว ledger
+    - สร้างบัญชีถ้ายังไม่มี และบันทึกรายการโอนกับค่าธรรมเนียม
+    - ติดธง cash_reconciled แล้วสร้าง reconciliation เป็น matched หรือ exception
+    - ส่ง heartbeat stripe-reconcile
+    result: เงินเข้าธนาคารตรงกับรายรับ หรือถูกชี้ว่าผิดปกติ
+    exceptions:
+    - ยอดไม่ตรง จับคู่ไม่ได้ หรือค่าธรรมเนียมเดิมต่าง → สถานะ exception
+    - payout ล้มขณะยังมียอดคืนเงินรอจัดสรร → เลื่อน payout ถัดไป (payout_deferred)
+    details:
+    - cron stripe-reconcile (30 2 * * * UTC = 09:30 เวลาไทย); --dry-run อ่านอย่างเดียว
+    - --days ค่าเริ่มต้น 90; in_transit ดูได้เฉพาะ dry run
+    - กันซ้ำด้วย reconciliation ที่มีแล้ว และ Idempotency-Key stripe:<payout>:<ชนิด>
+    - scope บัญชี solo_empire เงิน transfer และ fee แยกจากรายได้
+    rules: []
+    data:
+    - Stripe (อ่าน)
+    - finance accounts/transactions/reconciliations (อ่าน/เขียน)
+    - crm-api ledger (อ่าน/เขียน)
+    screens: []
+    api: []
+    code:
+    - src/empire_platform/stripe_reconcile.py::reconcile_payout
+    - src/empire_platform/stripe_reconcile.py::match_adjustments
+    - src/empire_platform/stripe_reconcile.py::run
+    tests:
+    - tests/test_stripe_reconcile.py::test_unmatched_payment_makes_an_exception
+    - tests/test_stripe_reconcile.py::test_refund_and_dispute_rows_match_and_dispute_fee_counts_once
+    - tests/test_stripe_reconcile.py::test_failed_payout_defers_later_refunds_until_reconciliation_is_confirmed
+    - tests/test_stripe_reconcile.py::test_dry_run_writes_nothing_and_previews_in_transit
+    status: ใช้งานในโค้ด
+- id: M11
+  name: ดูแลระบบและกู้คืน
+  purpose: คำสั่งของผู้ดูแลสำหรับฐานข้อมูล การเฝ้าระวัง การกู้คืน และสัญญา API
+  flows:
+  - id: FL-085
+    name: จัดการฐานข้อมูลพัฒนาบนเครื่อง
+    actor: ผู้ดูแลระบบ
+    trigger: รัน empire-db start, stop, reset, status หรือ psql
+    steps:
+    - สร้าง cluster ใน .runtime/pgdata ถ้ายังไม่มี
+    - เปิดผ่าน Unix socket สร้างบทบาท และรัน migration
+    - stop/status/psql ตามคำสั่ง
+    result: ฐานข้อมูลในเครื่องพร้อมหรือหยุดตามสั่ง
+    exceptions:
+    - ตั้ง EMPIRE_DB_MODE=hosted แล้วใช้ start/stop/reset/status → ปฏิเสธ
+    details:
+    - reset ลบข้อมูลในเครื่องทั้งหมดโดยไม่ถามยืนยัน
+    - psql ใช้บทบาท platform_api เป็นค่าเริ่มต้น (--role)
+    rules: []
+    data: []
+    screens: []
+    api: []
+    code:
+    - src/empire_platform/devdb.py::main
+    - src/empire_platform/devdb.py::bootstrap
+    - src/empire_platform/devdb.py::Cluster
+    tests:
+    - tests/test_neon.py::test_local_only_commands_refuse_hosted_mode
+    status: ใช้งานในโค้ด
+  - id: FL-086
+    name: รัน migration ฐานข้อมูล
+    actor: ผู้ดูแลระบบ
+    trigger: รัน empire-db migrate
+    steps:
+    - รวมไฟล์ migration ของ platform, tasks, graph, monitor
+    - เทียบ checksum กับที่เคยรัน
+    - รันไฟล์ใหม่ตามลำดับ
+    - พิมพ์รายการที่รัน
+    result: schema เป็นเวอร์ชันล่าสุด
+    exceptions:
+    - ไฟล์ที่เคยรันถูกแก้ → ปฏิเสธ
+    details:
+    - เก็บ sha256 ใน schema_migrations
+    - รันซ้ำไม่ทำอะไร
+    rules: []
+    data:
+    - public.schema_migrations (อ่าน/เขียน)
+    screens: []
+    api: []
+    code:
+    - src/empire_platform/devdb.py::migrate
+    - src/empire_platform/devdb.py::migration_files
+    tests:
+    - tests/test_migrations.py::test_rerunning_migrations_is_a_no_op
+    - tests/test_migrations.py::test_edited_migration_is_refused
+    status: ใช้งานในโค้ด
+  - id: FL-087
+    name: ตั้งฐานข้อมูลบน Neon
+    actor: ผู้ดูแลระบบ
+    trigger: รัน empire-neon provision
+    steps:
+    - หาหรือสร้าง project และ migrator
+    - สร้างบทบาทบริการแบบไม่มีสิทธิ์พิเศษ
+    - เขียน URL ลงไฟล์ db.env ที่เจ้าของอ่านได้คนเดียว
+    - รัน migration แล้วตรวจสิทธิ์บทบาท
+    result: ฐานข้อมูลจริงพร้อมใช้
+    exceptions:
+    - ไม่มี NEON_API_KEY → ออกรหัส 2
+    - ตรวจสิทธิ์ไม่ผ่าน → ออกรหัส 1
+    details:
+    - --project ค่าเริ่มต้น empire-platform, --region aws-ap-southeast-1
+    - รันซ้ำได้ คงรหัสผ่านเดิมของบทบาท
+    - 'บทบาท: platform_api, tasks_api, tasks_publisher, graph_api, platform_monitor, identity_api และ platform_tenancy (login ไม่ได้)'
+    rules: []
+    data:
+    - Neon API (อ่าน/เขียน)
+    - public.schema_migrations (เขียน)
+    screens: []
+    api: []
+    code:
+    - src/empire_platform/neon.py::main
+    - src/empire_platform/neon.py::ensure_runtime_roles
+    - src/empire_platform/neon.py::write_secrets
+    tests:
+    - tests/test_neon.py::test_provisioning_api_calls_are_idempotent
+    - tests/test_neon.py::test_runtime_roles_are_least_privilege_and_keep_their_passwords
+    - tests/test_neon.py::test_secrets_file_is_owner_only_and_parsed
+    status: ใช้งานในโค้ด
+  - id: FL-088
+    name: ตรวจสิทธิ์บทบาทฐานข้อมูลจริง
+    actor: ผู้ดูแลระบบ
+    trigger: รัน empire-neon verify
+    steps:
+    - ต่อฐานข้อมูลด้วย migrator
+    - ตรวจคุณสมบัติ สมาชิกภาพ และการเป็นเจ้าของตารางของบทบาทบริการ
+    - ลองต่อด้วยแต่ละบทบาท
+    result: รายงานว่าปลอดภัยหรือมีปัญหา
+    exceptions:
+    - พบปัญหา → ออกรหัส 1
+    details:
+    - อ่านอย่างเดียว
+    rules: []
+    data:
+    - pg_roles (อ่าน)
+    screens: []
+    api: []
+    code:
+    - src/empire_platform/neon.py::verify
+    - src/empire_platform/neon.py::main
+    tests:
+    - tests/test_neon.py::test_verify_flags_runtime_role_memberships
+    status: ใช้งานในโค้ด
+  - id: FL-089
+    name: ตรวจสุขภาพแพลตฟอร์มและแจ้งเตือน
+    actor: ผู้ดูแลระบบ
+    trigger: รัน empire-monitor (--api, --tokens, --json, --notify)
+    steps:
+    - อ่าน snapshot ด้วยบทบาท platform_monitor (เฉพาะรหัส จำนวน เวลา)
+    - เทียบกับรอบก่อน และเช็ก /health กับอายุ token
+    - จัดระดับ ok, warn, breach และบันทึกใน .runtime/monitor
+    - ถ้า --notify และไม่ ok ส่งเข้า notifications cell
+    result: รู้ว่ามีสัญญาณต้องย้อนกลับหรือแก้หรือไม่ (ออกรหัส 0/1/2)
+    exceptions:
+    - ไม่ได้ตั้งค่าแจ้งเตือน → ข้ามการส่ง
+    - ส่งไม่สำเร็จ → พิมพ์ notify failed
+    details:
+    - งานหาย หรือเลขงานซ้ำ = breach
+    - outbox ค้าง >15 นาที warn, >60 นาที breach; retry ≥3 warn
+    - กราฟช้า >60 นาที
+    - ปิดการเขียน = warn
+    - API ล่ม warn, >30 นาที breach
+    - execution ค้าง >15 นาที warn, >24 ชม. breach
+    - token เหลือ ≤7 วัน warn, หมดแล้ว breach
+    - identity gate ครบ 14 วันสะอาดเตือนหนึ่งครั้ง
+    - แจ้งเตือนกันซ้ำรายวันต่อระดับ
+    - โค้ดไม่ได้ตั้งเวลาให้ ต้องมีคนหรือ cron ภายนอกรัน
+    rules: []
+    data:
+    - tasks.tasks (อ่าน)
+    - tasks.outbox (อ่าน)
+    - platform.executions (อ่าน)
+    - platform.identity_shadow_daily (อ่าน)
+    - notifications cell (เขียน)
+    screens: []
+    api: []
+    code:
+    - src/empire_platform/monitor.py::main
+    - src/empire_platform/monitor.py::run
+    - src/empire_platform/monitor.py::evaluate
+    - src/empire_platform/monitor.py::notify
+    - src/empire_platform/monitor.py::identity_gate
+    tests:
+    - tests/test_monitor.py::test_monitor_role_cannot_read_content_or_write
+    - tests/test_monitor.py::test_outbox_api_and_switch_signals
+    - tests/test_monitor.py::test_cell_execution_signals
+    - tests/test_monitor_notify.py::test_breach_is_queued_once_per_day_without_leaking_the_token
+    status: ใช้งานในโค้ด
+  - id: FL-090
+    name: ซ้อมกู้คืนฐานข้อมูลแบบออฟไลน์
+    actor: ผู้ดูแลระบบ
+    trigger: รัน pytest tests/test_recovery_rehearsal.py
+    steps:
+    - สร้าง cluster ชั่วคราวและข้อมูลสมมติ
+    - pg_dump แล้วเขียนเพิ่มหลังจุดสำรอง
+    - กู้ลง cluster ใหม่แยกต่างหาก
+    - เทียบทุกแถว ตรวจ RLS สิทธิ์ และส่ง outbox ต่อ
+    - พิมพ์ผลเป็น JSON
+    result: มีหลักฐานว่าสำรอง/กู้ในเครื่องได้
+    exceptions:
+    - ปลายทางไม่ใช่ของจำลอง มีไฟล์หรือฐานข้อมูลชื่อนั้นอยู่แล้ว → ปฏิเสธ
+    - กู้ล้ม → ลบเฉพาะฐานข้อมูลใหม่ที่สร้าง
+    details:
+    - ไม่แตะ db.env หรือระบบจริง
+    - การกู้บน Neon ยังไม่ได้ยืนยัน และยังไม่มีเป้า RPO/RTO
+    rules: []
+    data: []
+    screens: []
+    api: []
+    code:
+    - tests/test_recovery_rehearsal.py::test_synthetic_dump_restore_preserves_data_security_and_delivery
+    tests:
+    - tests/test_recovery_rehearsal.py::test_synthetic_dump_restore_preserves_data_security_and_delivery
+    - tests/test_recovery_rehearsal.py::test_recovery_rejects_non_fixture_endpoint
+    - tests/test_recovery_rehearsal.py::test_failed_restore_removes_only_its_new_database
+    status: ใช้งานในโค้ด
+  - id: FL-091
+    name: กู้บน Neon แบบแยก branch
+    actor: เจ้าของและผู้ดูแลระบบ
+    trigger: เกิดเหตุข้อมูลเสียหรือถึงรอบซ้อมจริง
+    steps:
+    - อ่าน metadata และยืนยันจุดกู้ที่อยู่ในช่วงเก็บ
+    - ขออนุมัติสร้าง branch ใหม่แยกจากของจริง
+    - ตรวจยอดรวมและความปลอดภัยแบบอ่านอย่างเดียว
+    - บันทึกเวลา RPO/RTO และความต่าง
+    - เจ้าของตัดสินว่าจะสลับระบบหรือไม่
+    result: มีหลักฐานให้เจ้าของตัดสินใจ
+    exceptions:
+    - จุดกู้ที่ต้องการไม่อยู่ในช่วง → หยุดและแจ้ง
+    details:
+    - เป็นขั้นตอนใน docs/runbooks/recovery.md ไม่มีคำสั่งในโค้ด
+    - ยังไม่เคยยืนยันจริง
+    - ห้ามกู้ทับ root branch ตาม runbook
+    rules: []
+    data: []
+    screens: []
+    api: []
+    code: []
+    tests: []
+    status: ปิดไว้ / รอเงื่อนไข
+  - id: FL-092
+    name: สำรองและกู้ฐานข้อมูลด้วยฟังก์ชัน cutover
+    actor: ผู้ดูแลระบบ
+    trigger: เรียก cutover.backup หรือ restore จาก Python
+    steps:
+    - ผู้ดูแลเรียกฟังก์ชันจาก Python
+    - 'backup: pg_dump แบบ custom ลงไฟล์'
+    - 'restore: กู้ลงฐานข้อมูลใหม่เท่านั้น'
+    result: ได้ไฟล์สำรองหรือฐานข้อมูลที่กู้
+    exceptions:
+    - เครื่องมือล้ม → ToolFailed โดยไม่พิมพ์ connection string
+    details:
+    - เป็นเครื่องมือยุคย้ายจาก SQLite ไม่มีคำสั่ง CLI และ runbook ระบุว่าไม่รองรับการกู้ระบบจริง
+    rules: []
+    data: []
+    screens: []
+    api: []
+    code:
+    - src/empire_platform/cutover.py::backup
+    - src/empire_platform/cutover.py::restore
+    tests: []
+    status: ปิดไว้ / รอเงื่อนไข
+  - id: FL-093
+    name: เปิด/ปิดการเขียนของ Tasks API
+    actor: ผู้ดูแลระบบ
+    trigger: เรียก cutover.set_writes หรือแก้ tasks.settings ในนาม migrator
+    steps:
+    - ตั้ง writes_enabled
+    - รอคำขอเขียนที่กำลังทำให้จบ (ล็อกแถว)
+    - คำขอเขียนใหม่ได้ 503
+    result: หยุดหรือเปิดการเขียนโดยการอ่านยังใช้ได้
+    exceptions:
+    - บทบาทบริการแก้ค่านี้ไม่ได้
+    details:
+    - มีเฉพาะฟังก์ชัน ไม่มีคำสั่ง CLI
+    - ปิดแล้วคำขอแก้งานตอบ 503 writes_disabled และ monitor เตือน
+    - route ของ catalog ไม่ผ่านจุดเช็กนี้ใน Python
+    - 'ฐานข้อมูล: tasks.writes_enabled ใน services/tasks/migrations/1004_write_switch.sql'
+    rules: []
+    data:
+    - tasks.settings (เขียน)
+    screens: []
+    api: []
+    code:
+    - src/empire_platform/cutover.py::set_writes
+    tests: []
+    status: ใช้งานในโค้ด
+  - id: FL-094
+    name: ย้อนกลับไป SQLite
+    actor: ผู้ดูแลระบบ
+    trigger: ใช้ตอนช่วงย้ายระบบ
+    steps:
+    - ปิดการเขียน และสำรอง
+    - export_to_sqlite ใน transaction เดียว
+    - ตรวจลิงก์ที่ map ไม่ได้
+    - unfreeze_sqlite ให้ตัวเขียนเดิมกลับมา
+    result: ข้อมูลหลังย้ายกลับไปอยู่ใน SQLite
+    exceptions:
+    - export ล้ม → ไม่เปลี่ยนอะไร
+    details:
+    - เลิกใช้แล้วหลัง cutover 2026-10-09
+    - มีฟังก์ชัน freeze_sqlite, unfreeze_sqlite, export_to_sqlite เหลือในโค้ด
+    rules: []
+    data: []
+    screens: []
+    api: []
+    code:
+    - src/empire_platform/cutover.py::export_to_sqlite
+    - src/empire_platform/cutover.py::freeze_sqlite
+    - src/empire_platform/cutover.py::unfreeze_sqlite
+    tests: []
+    status: ปิดไว้ / รอเงื่อนไข
+  - id: FL-095
+    name: ตรวจหรือเขียนสัญญา OpenAPI
+    actor: ผู้ดูแลระบบ
+    trigger: รัน empire-contracts [--check]
+    steps:
+    - สร้าง OpenAPI จากโค้ด
+    - 'ปกติ: เขียนไฟล์ contracts/tasks/v1/openapi.json'
+    - '--check: เทียบกับไฟล์ที่ commit ไว้โดยไม่เขียน'
+    result: สัญญาตรงกับโค้ด
+    exceptions:
+    - --check แล้วไม่ตรง → ออกรหัส 1
+    details:
+    - CI ใช้ test เทียบสัญญา
+    rules: []
+    data: []
+    screens: []
+    api: []
+    code:
+    - src/empire_platform/contracts.py::main
+    - src/empire_platform/contracts.py::render
+    tests:
+    - tests/test_tasks_contract.py::test_committed_openapi_matches_the_code
+    status: ใช้งานในโค้ด
+  - id: FL-096
+    name: สร้างชุดหลักฐานสำหรับรีวิว
+    actor: ผู้ดูแลระบบ
+    trigger: รัน python scripts/evidence.py
+    steps:
+    - รัน pytest ทั้งหมด
+    - รวมผลเทสต์ความปลอดภัย ประวัติ commit และสัญญา
+    - สแกนความลับ
+    - เขียนโฟลเดอร์ .runtime/evidence/<เวลา>
+    result: ได้ชุดเอกสารให้คนรีวิว
+    exceptions:
+    - เทสต์ล้ม หรือไม่มีผล rehearsal ที่ ok → ออกรหัส 1
+    details:
+    - ผล migration dry run เป็นค่าคงที่ในสคริปต์ (การ import ถูกถอดแล้ว)
+    - ไฟล์ rehearsal.json มาจาก .runtime/readiness ที่ repo นี้ไม่ได้สร้างแล้ว
+    - สแกนความลับเรียกผ่าน uvx
+    rules: []
+    data: []
+    screens: []
+    api: []
+    code:
+    - scripts/evidence.py::main
+    tests: []
+    status: ใช้งานในโค้ด
+not_flows:
+- path: GET /health
+  why: เช็กว่า process ยังอยู่ (ตอบ ok)
+- path: GET /readyz
+  why: เช็กความพร้อมของฐานข้อมูลสำหรับการ deploy (200 ready / 503 unavailable, cache 1 วินาที, deadline 7 วินาที)
+- path: docker-entrypoint.sh
+  why: เลือก process ตาม EMPIRE_SERVICE ค่าอื่นออกรหัส 64 ไม่ใช่การทำงานของผู้ใช้
+open_questions:
+- tasks-publisher รันชั่วโมงละครั้ง แต่ monitor เตือน outbox ค้างเกิน 15 นาที และ breach เกิน 60 นาที สภาพปกติจึงอาจถูกเตือน
+  ควรปรับเกณฑ์หรือความถี่หรือไม่
+- 'empire-monitor ใครเป็นคนรันและถี่แค่ไหนตอนนี้: runbook พูดถึง crontab ของเจ้าของในอดีต และใน .railway/railway.ts
+  ไม่มี service นี้'
+- docs/diagrams/12-api-integration.md ไม่มี GET /v1/tasks/lookup และ route /v1/catalog/* ในตาราง endpoint ที่ serve
+  แม้โค้ดมี
+- empire-recurring --dry-run คำนวณวันจาก due_date ของงานแม่เมื่อรอบล่าสุดไม่มีวัน แต่ API (next_occurrence) ไม่ทำแบบนั้น
+  ผลดูล่วงหน้าจึงอาจไม่ตรงกับผลจริง
+- dependency ของงานไม่ตรวจการรอวนเป็นวง และไม่มีทางลบผ่าน API ต้องการหรือไม่
+- platform-identity เรียกฟังก์ชัน tenancy จริงในระบบ production แล้วหรือยัง ยืนยันจาก repo นี้ไม่ได้ (test_identity_tenancy.py
+  ข้ามเมื่อไม่ได้ติดตั้ง package)
+- IDENTITY_SHADOW_URL และ EMPIRE_NOTIFICATIONS_API ตั้งใน production อยู่หรือไม่ โค้ดบอกไม่ได้
+- Graph read API และ consent ยังไม่ถูก serve แต่ MCP stdio ประกาศ tool graph.* ไว้ จะ deploy หรือถอด
+- docs/policies/task-deletion.md สถานะยัง proposed ใช้เป็นนโยบายจริงแล้วหรือยัง
+- scripts/evidence.py ต้องมี rehearsal.json ที่ ok แต่สคริปต์สร้างไฟล์นั้นถูกถอดแล้ว จึงออกรหัส 1 เสมอถ้าไม่มีไฟล์เก่าใน
+  .runtime/readiness ตั้งใจหรือไม่
+- SQL function (tenancy, catalog, execution) ตัวตรวจผูกเป็น code ไม่ได้ จึงเขียนชื่อไว้ใน details
+- repo ไม่มีตารางกฎธุรกิจ (BR-xx) ใน DOCPACK ทุก flow จึงไม่มีรหัสกฎ
