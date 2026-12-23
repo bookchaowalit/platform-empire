@@ -31,6 +31,28 @@ def test_tool_errors_never_carry_upstream_text(body):
     assert "hunter2" not in repr(failure.value)
 
 
+@pytest.mark.parametrize(
+    ("status", "word"),
+    [
+        (401, "401: unauthorized"),
+        (403, "403: forbidden"),
+        (404, "404: not_found"),
+        (429, "429: rate_limited"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("name", "arguments"),
+    [
+        ("tasks.get", {"number": 721}),
+        ("tasks.get_many", {"numbers": [721]}),
+        ("tasks.list", {"newest_first": True}),
+    ],
+)
+def test_read_tools_say_which_refusal_it_was(name, arguments, status, word):
+    with pytest.raises(ToolError, match=word):
+        asyncio.run(server_with(status, {}).call_tool(name, arguments))
+
+
 def test_server_errors_map_to_fixed_words():
     with pytest.raises(ToolError) as failure:
         asyncio.run(
