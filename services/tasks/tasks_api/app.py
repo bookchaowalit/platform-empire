@@ -567,7 +567,10 @@ def create_app(
     Caller = Annotated[Principal, Depends(principal)]
 
     @contextmanager
-    def bound(caller: Principal) -> Iterator[psycopg.Connection[DictRow]]:
+    def bound(
+        caller: Principal, *, one_snapshot: bool = False
+    ) -> Iterator[psycopg.Connection[DictRow]]:
+        """``one_snapshot``: every statement sees the data as of the first one."""
         try:
             conn = connect()
         except (
@@ -578,6 +581,10 @@ def create_app(
             ) from exc
         conn.row_factory = dict_row
         try:
+            if one_snapshot:  # must come first in the transaction, and ends with it
+                conn.execute(
+                    "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"
+                )
             conn.execute(
                 "SELECT set_config('app.workspace_id', %s, true)",
                 (str(caller.workspace),),
@@ -977,7 +984,11 @@ def create_app(
     @app.get(
         "/v1/tasks/lookup",
         response_model=TaskLookup,
-        responses={401: {"model": Problem}, 403: {"model": Problem}},
+        responses={
+            401: {"model": Problem},
+            403: {"model": Problem},
+            409: {"model": Problem},
+        },
     )
     def lookup_tasks(
         caller: Caller,
@@ -998,7 +1009,8 @@ def create_app(
         """
         precheck(caller, request_for(caller, "tasks.task:read", "*"), not_found=False)
         wanted = list(dict.fromkeys(numbers))
-        with bound(caller) as conn:
+        # Tasks, dependencies and links are three reads that must not contradict each other.
+        with bound(caller, one_snapshot=True) as conn:
             clock = conn.execute("SELECT now() AS as_of").fetchone()
             assert clock is not None
             # nosemgrep: python.sqlalchemy.security.sqlalchemy-execute-raw-query.sqlalchemy-execute-raw-query -- TASK_FIELDS is a module constant; the values are bound as a %s parameter

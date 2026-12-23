@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import psycopg
 import pytest
-from test_tasks_api import client, create, keys, superuser, token, world  # noqa: F401  (fixtures)
+from fastapi.testclient import TestClient
+from tasks_api.app import create_app
+from tasks_api.auth import TokenVerifier
+from test_tasks_api import ISSUER, client, create, keys, superuser, token, world  # noqa: F401  (fixtures)
 from test_tasks_contract import validator
 
 LOOKUP = "/v1/tasks/lookup"
@@ -83,6 +87,41 @@ def test_lookup_says_what_a_task_waits_for(client, owner):
     client.post(f"/v1/tasks/{gate['id']}/complete", headers=owner)
     (item,) = look(client, owner, task["number"])
     assert (item["blocked_by"], item["blocked_reasons"]) == ([], ["status_blocked"])
+
+
+def test_lookup_reads_one_snapshot_during_a_concurrent_write(
+    client, cluster, keys, owner
+):
+    gate, task = create(client, owner), create(client, owner)
+    client.put(
+        f"/v1/tasks/{task['id']}/dependencies",
+        json={"depends_on": gate["number"]},
+        headers=owner,
+    )
+    raced = []
+
+    class Interleaved(psycopg.Connection):
+        def execute(self, query, params=None, **kwargs):
+            if "FROM tasks.task_dependencies x" in str(query) and not raced:
+                # Finish the gate after the tasks were read, before the dependencies are.
+                raced.append(
+                    client.post(f"/v1/tasks/{gate['id']}/complete", headers=owner)
+                )
+            return super().execute(query, params, **kwargs)
+
+    _, public_pem = keys
+    racing = TestClient(
+        create_app(
+            lambda: Interleaved.connect(cluster.conninfo("tasks_api")),
+            TokenVerifier(public_pem, ISSUER),
+        )
+    )
+    seen_gate, seen_task = look(racing, owner, gate["number"], task["number"])
+    assert [r.status_code for r in raced] == [200]
+    assert seen_gate["task"]["status"] == seen_task["dependencies"][0]["status"]
+    assert seen_task["blocked_by"] == [gate["number"]]
+    (after,) = look(client, owner, task["number"])
+    assert after["blocked_by"] == []
 
 
 def test_lookup_finds_archived_tasks(client, owner):
