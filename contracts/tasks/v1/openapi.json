@@ -2474,7 +2474,7 @@
         "description": "One requested number. A number of another workspace looks exactly like an unused one.",
         "properties": {
           "blocked_by": {
-            "description": "Unfinished tasks this one waits for",
+            "description": "Listed dependencies that are not done or cancelled, whatever their type (the rule of the agent queue); empty once this task is done or cancelled",
             "items": {
               "type": "integer"
             },
@@ -2494,11 +2494,18 @@
             "type": "array"
           },
           "dependencies": {
+            "description": "Unfinished ones first, then by number",
             "items": {
               "$ref": "#/components/schemas/TaskDependency"
             },
             "title": "Dependencies",
             "type": "array"
+          },
+          "dependencies_truncated": {
+            "default": false,
+            "description": "More exist: read them from /v1/task-dependencies",
+            "title": "Dependencies Truncated",
+            "type": "boolean"
           },
           "links": {
             "items": {

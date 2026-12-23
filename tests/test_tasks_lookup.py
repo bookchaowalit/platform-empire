@@ -89,6 +89,41 @@ def test_lookup_says_what_a_task_waits_for(client, owner):
     assert (item["blocked_by"], item["blocked_reasons"]) == ([], ["status_blocked"])
 
 
+def test_a_finished_task_waits_for_nothing(client, owner):
+    gate, task = create(client, owner), create(client, owner)
+    client.put(
+        f"/v1/tasks/{task['id']}/dependencies",
+        json={"depends_on": gate["number"], "dependency_type": "start_to_start"},
+        headers=owner,
+    )
+    (item,) = look(client, owner, task["number"])
+    assert item["blocked_by"] == [gate["number"]]  # any type, as in the agent queue
+    client.patch(f"/v1/tasks/{task['id']}", json={"status": "cancelled"}, headers=owner)
+    (item,) = look(client, owner, task["number"])
+    assert item["task"]["status"] == "cancelled"
+    assert [d["number"] for d in item["dependencies"]] == [gate["number"]]
+    assert (item["blocked_by"], item["blocked_reasons"]) == ([], [])
+
+
+def test_lookup_caps_dependencies_and_keeps_the_unfinished_ones(
+    client, owner, world, cluster
+):
+    task = create(client, owner)
+    superuser(
+        cluster,
+        "WITH made AS (INSERT INTO tasks.tasks (workspace_id, title, status)"
+        " SELECT %s, 'Dep ' || n, CASE WHEN n > 58 THEN 'todo' ELSE 'cancelled' END"
+        " FROM generate_series(1, 60) n RETURNING id)"
+        " INSERT INTO tasks.task_dependencies (workspace_id, task_id, depends_on_task_id)"
+        " SELECT %s, %s, id FROM made RETURNING task_id",
+        (world.alpha, world.alpha, task["id"]),
+    )
+    (item,) = look(client, owner, task["number"])
+    assert len(item["dependencies"]) == 50
+    assert item["dependencies_truncated"] is True
+    assert len(item["blocked_by"]) == 2
+
+
 def test_lookup_reads_one_snapshot_during_a_concurrent_write(
     client, cluster, keys, owner
 ):
