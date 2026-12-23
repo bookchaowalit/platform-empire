@@ -188,7 +188,7 @@ modules:
     actor: ผู้ดูแลระบบ
     trigger: รัน empire-token-rotate เอง (ทางสำรอง)
     steps:
-    - หา automation ที่ token ในเครื่องหรือที่ deploy แล้วใกล้หมดอายุหรือหายไป
+    - หา automation ที่ token ในเครื่องใกล้หมดอายุหรือหายไป (สำเนาที่ deploy แล้วตรวจเฉพาะบน Railway; Vercel ดูแค่สำเนาในเครื่อง)
     - provision และออก token ใหม่เฉพาะตัวที่ถึงกำหนด
     - ส่งค่าเข้า Railway/Vercel ทาง stdin ตาม deployments.json
     - สั่ง deploy Vercel ครั้งเดียวต่อโปรเจกต์ แล้วพิมพ์ผลเป็น JSON ทีละบรรทัด
@@ -517,7 +517,7 @@ modules:
     details:
     - คิว 256 รายการ, timeout 2 วินาที (ต่อ 1 วินาที)
     - URL ต้อง https หรือ localhost; mirror key ยาวอย่างน้อย 32 ตัว
-    - เก็บแค่วัน ผลลัพธ์ และจำนวน (ย้อนหลังได้ไม่เกิน 7 วัน)
+    - เก็บแค่วัน ผลลัพธ์ และจำนวน (ตัวนับที่ค้างเขียนเก่าเกิน 7 วันถูกทิ้ง; empire-monitor อ่านย้อนหลัง 16 วันเพื่อตัดสินเกณฑ์ 14 วัน)
     - log เฉพาะ action กับคำตัดสิน ไม่มี token หรือทรัพยากร
     - ปิดอยู่จนกว่าจะตั้ง URL
     rules: []
@@ -969,7 +969,7 @@ modules:
     - ทุกคำขอผูกกับ workspace ใน token (forced RLS)
     - limit 1-200 ค่าเริ่มต้น 50; after/before; order=number หรือ -number
     - 'ตัวกรอง: status (หลายค่า), external_source, no_external_source, project ≤200, category ≤100, priority_max 1-5, due_from, due_before (ไม่รวม), completed_from/before, created_from/before, reminder_due_before (เฉพาะที่ยังไม่ส่ง), missing_calendar_event, numbers ≤500, parent, q ≤200 (ค้น title/description), include_archived (ค่าเริ่มต้น false)'
-    - token ที่ไม่มี scope อ่านได้ 404
+    - token ที่ไม่มี scope อ่าน → 403 scope_insufficient (ไม่ใช่ 404)
     - 'MCP: tasks.list'
     rules: []
     data:
