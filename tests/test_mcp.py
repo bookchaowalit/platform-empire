@@ -52,6 +52,7 @@ def test_tools_take_no_identity_arguments(apps, gworld, gtoken):
     assert {tool.name for tool in tools} == {
         "tasks.list",
         "tasks.get",
+        "tasks.get_many",
         "tasks.create",
         "tasks.update",
         "tasks.complete",
@@ -170,6 +171,92 @@ def test_dependency_tools_make_a_task_wait(apps, gworld, gtoken):
     assert [(d["task_number"], d["depends_on_number"]) for d in listed] == [
         (second["number"], first["number"])
     ]
+
+
+def test_get_takes_a_number_or_a_uuid_but_not_both(apps, gworld, gtoken):
+    server = server_for(apps, gtoken(gworld.owner, gworld.ws))
+    made = call(server, "tasks.create", {"title": "Find me by number"})
+    by_number = call(server, "tasks.get", {"number": made["number"]})
+    assert by_number == call(server, "tasks.get", {"task_id": made["id"]})
+    assert by_number["id"] == made["id"]
+    for bad in ({}, {"number": made["number"], "task_id": made["id"]}, {"number": -1}):
+        with pytest.raises(ToolError, match="invalid_arguments"):
+            asyncio.run(server.call_tool("tasks.get", bad))
+    with pytest.raises(ToolError, match="404: not_found"):
+        asyncio.run(server.call_tool("tasks.get", {"number": 9_000_000}))
+
+
+def test_tool_schemas_stay_usable_by_model_providers(apps, gworld, gtoken):
+    server = server_for(apps, gtoken(gworld.owner, gworld.ws))
+    tools = {tool.name: tool for tool in asyncio.run(server.list_tools())}
+    for tool in tools.values():
+        assert not {"oneOf", "anyOf", "allOf"} & set(tool.input_schema), tool.name
+    assert "exactly one" in tools["tasks.get"].description
+
+
+def test_get_many_explains_waiting_and_never_claims_a_run(apps, gworld, gtoken):
+    server = server_for(apps, gtoken(gworld.owner, gworld.ws))
+    gate = call(server, "tasks.create", {"title": "Gate"})
+    task = call(server, "tasks.create", {"title": "After the gate"})
+    call(
+        server,
+        "tasks.depend",
+        {"task_id": task["id"], "depends_on": gate["number"]},
+    )
+    read = call(server, "tasks.get_many", {"numbers": [task["number"], 9_000_000]})
+    waiting, missing = read["items"]
+    assert read["as_of"]
+    assert waiting["task"]["id"] == task["id"]
+    assert waiting["blocked_by"] == [gate["number"]]
+    assert waiting["blocked_reasons"] == ["waiting_on_dependencies"]
+    assert waiting["execution"] == {"status": "unknown", "host": None}
+    assert missing["outcome"] == "not_found"
+    assert "execution" not in missing
+    for bad in ([], list(range(101)), [-1]):
+        with pytest.raises(ToolError, match="invalid_arguments: numbers"):
+            asyncio.run(server.call_tool("tasks.get_many", {"numbers": bad}))
+
+
+def test_other_workspaces_and_agents_without_a_grant_read_nothing(apps, gworld, gtoken):
+    owner = server_for(apps, gtoken(gworld.owner, gworld.ws))
+    number = call(owner, "tasks.create", {"title": "Not yours"})["number"]
+    foreign = server_for(apps, gtoken(gworld.outsider, gworld.ws))
+    ungranted = server_for(apps, gtoken(gworld.coach, gworld.ws))
+    for server in (foreign, ungranted):
+        with pytest.raises(ToolError, match="404: not_found"):
+            asyncio.run(server.call_tool("tasks.get", {"number": number}))
+        with pytest.raises(ToolError, match="403: forbidden"):
+            asyncio.run(server.call_tool("tasks.get_many", {"numbers": [number]}))
+
+
+@pytest.mark.parametrize("newest_first", [False, True])
+def test_list_walks_past_200_tasks(cluster, apps, gworld, gtoken, newest_first):
+    server = server_for(apps, gtoken(gworld.owner, gworld.ws))
+    superuser(
+        cluster,
+        "INSERT INTO tasks.tasks (workspace_id, title, status)"
+        " SELECT %s, 'Bulk ' || n, 'in_progress' FROM generate_series(1, 205) n RETURNING id",
+        (gworld.ws,),
+    )
+    walked, cursor = [], None
+    while True:
+        page = call(
+            server,
+            "tasks.list",
+            {
+                "status": "in_progress",
+                "limit": 200,
+                "newest_first": newest_first,
+                "cursor": cursor,
+            },
+        )
+        walked += [task["number"] for task in page["items"]]
+        if page["next_cursor"] is None:
+            break
+        assert page["next_cursor"] != cursor, "the same page came back"
+        cursor = page["next_cursor"]
+    assert len(walked) >= 205
+    assert walked == sorted(set(walked), reverse=newest_first)
 
 
 def test_end_to_end_task_from_mcp_to_graph(cluster, apps, gworld, gtoken):

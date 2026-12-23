@@ -291,6 +291,7 @@ def test_mapped_subject_lists_and_creates_with_attribution(
     assert names == {
         "tasks.list",
         "tasks.get",
+        "tasks.get_many",
         "tasks.create",
         "tasks.update",
         "tasks.complete",
