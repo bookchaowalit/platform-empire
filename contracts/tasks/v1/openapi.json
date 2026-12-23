@@ -2336,6 +2336,90 @@
         "title": "TaskCreate",
         "type": "object"
       },
+      "TaskDependency": {
+        "properties": {
+          "dependency_type": {
+            "enum": [
+              "finish_to_start",
+              "start_to_start",
+              "finish_to_finish",
+              "start_to_finish"
+            ],
+            "title": "Dependency Type",
+            "type": "string"
+          },
+          "finished": {
+            "description": "The task waited for is done or cancelled",
+            "title": "Finished",
+            "type": "boolean"
+          },
+          "number": {
+            "title": "Number",
+            "type": "integer"
+          },
+          "status": {
+            "enum": [
+              "todo",
+              "in_progress",
+              "done",
+              "blocked",
+              "cancelled"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          }
+        },
+        "required": [
+          "number",
+          "title",
+          "status",
+          "dependency_type",
+          "finished"
+        ],
+        "title": "TaskDependency",
+        "type": "object"
+      },
+      "TaskEvidence": {
+        "properties": {
+          "relation": {
+            "enum": [
+              "supports-goal",
+              "belongs-to",
+              "related-to",
+              "depends-on",
+              "part-of"
+            ],
+            "title": "Relation",
+            "type": "string"
+          },
+          "target_ref": {
+            "title": "Target Ref",
+            "type": "string"
+          },
+          "target_type": {
+            "enum": [
+              "goal",
+              "project",
+              "context",
+              "skill",
+              "task"
+            ],
+            "title": "Target Type",
+            "type": "string"
+          }
+        },
+        "required": [
+          "relation",
+          "target_type",
+          "target_ref"
+        ],
+        "title": "TaskEvidence",
+        "type": "object"
+      },
       "TaskList": {
         "properties": {
           "items": {
@@ -2344,12 +2428,118 @@
             },
             "title": "Items",
             "type": "array"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Number of the last task when more follow: send it as `after` (order=number) or `before` (order=-number). Null on the last page.",
+            "title": "Next Cursor"
           }
         },
         "required": [
           "items"
         ],
         "title": "TaskList",
+        "type": "object"
+      },
+      "TaskLookup": {
+        "properties": {
+          "as_of": {
+            "format": "date-time",
+            "title": "As Of",
+            "type": "string"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/TaskLookupItem"
+            },
+            "title": "Items",
+            "type": "array"
+          }
+        },
+        "required": [
+          "as_of",
+          "items"
+        ],
+        "title": "TaskLookup",
+        "type": "object"
+      },
+      "TaskLookupItem": {
+        "description": "One requested number. A number of another workspace looks exactly like an unused one.",
+        "properties": {
+          "blocked_by": {
+            "description": "Unfinished tasks this one waits for",
+            "items": {
+              "type": "integer"
+            },
+            "title": "Blocked By",
+            "type": "array"
+          },
+          "blocked_reasons": {
+            "description": "Only what is stored here; says nothing about a running agent or host",
+            "items": {
+              "enum": [
+                "status_blocked",
+                "waiting_on_dependencies"
+              ],
+              "type": "string"
+            },
+            "title": "Blocked Reasons",
+            "type": "array"
+          },
+          "dependencies": {
+            "items": {
+              "$ref": "#/components/schemas/TaskDependency"
+            },
+            "title": "Dependencies",
+            "type": "array"
+          },
+          "links": {
+            "items": {
+              "$ref": "#/components/schemas/TaskEvidence"
+            },
+            "title": "Links",
+            "type": "array"
+          },
+          "links_truncated": {
+            "default": false,
+            "title": "Links Truncated",
+            "type": "boolean"
+          },
+          "number": {
+            "title": "Number",
+            "type": "integer"
+          },
+          "outcome": {
+            "enum": [
+              "found",
+              "not_found"
+            ],
+            "title": "Outcome",
+            "type": "string"
+          },
+          "task": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Task"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "number",
+          "outcome"
+        ],
+        "title": "TaskLookupItem",
         "type": "object"
       },
       "TaskRef": {
@@ -5193,7 +5383,7 @@
     },
     "/v1/tasks": {
       "get": {
-        "description": "Filters cover what the SQLite-era readers and writers selected; ordered by task number.",
+        "description": "Filters cover what the SQLite-era readers and writers selected; ordered by task number.\n\nNumbers are unique and never change, so a walk by cursor never repeats a task.",
         "operationId": "list_tasks_v1_tasks_get",
         "parameters": [
           {
@@ -5204,6 +5394,7 @@
             "schema": {
               "anyOf": [
                 {
+                  "maximum": 9223372036854775807,
                   "minimum": 0,
                   "type": "integer"
                 },
@@ -5213,6 +5404,42 @@
               ],
               "description": "Cursor: return tasks numbered above this",
               "title": "After"
+            }
+          },
+          {
+            "description": "Cursor: return tasks numbered below this",
+            "in": "query",
+            "name": "before",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maximum": 9223372036854775807,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Cursor: return tasks numbered below this",
+              "title": "Before"
+            }
+          },
+          {
+            "description": "By task number; -number is newest first",
+            "in": "query",
+            "name": "order",
+            "required": false,
+            "schema": {
+              "default": "number",
+              "description": "By task number; -number is newest first",
+              "enum": [
+                "number",
+                "-number"
+              ],
+              "title": "Order",
+              "type": "string"
             }
           },
           {
@@ -5956,6 +6183,107 @@
         "summary": "Upsert External"
       }
     },
+    "/v1/tasks/lookup": {
+      "get": {
+        "description": "Several tasks by number, with what each one waits for, archived tasks included.\n\nSame single decision as the list (read on the workspace). Every requested number\ngets an answer, in the order asked; one that is not in the caller's workspace is\n``not_found`` and does not fail the others.",
+        "operationId": "lookup_tasks_v1_tasks_lookup_get",
+        "parameters": [
+          {
+            "description": "Task numbers; a repeated number is answered once",
+            "in": "query",
+            "name": "numbers",
+            "required": true,
+            "schema": {
+              "description": "Task numbers; a repeated number is answered once",
+              "items": {
+                "maximum": 9223372036854775807,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "maxItems": 100,
+              "minItems": 1,
+              "title": "Numbers",
+              "type": "array"
+            }
+          },
+          {
+            "in": "header",
+            "name": "authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-empire-channel",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Empire-Channel"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TaskLookup"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Lookup Tasks"
+      }
+    },
     "/v1/tasks/number/{number}": {
       "get": {
         "operationId": "get_by_number_v1_tasks_number__number__get",
@@ -5965,6 +6293,8 @@
             "name": "number",
             "required": true,
             "schema": {
+              "maximum": 9223372036854775807,
+              "minimum": -9223372036854775807,
               "title": "Number",
               "type": "integer"
             }

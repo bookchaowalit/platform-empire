@@ -102,6 +102,11 @@ correlation_id: ContextVar[str] = ContextVar("correlation_id", default="")
 log = logging.getLogger("tasks_api")
 READINESS_CACHE_SECONDS = 1.0
 READINESS_RESPONSE_SECONDS = 7.0
+MAX_TASK_NUMBER = (
+    2**63 - 1
+)  # legacy_id is a bigint: a larger number is a 422, not a database error
+MAX_LOOKUP_NUMBERS = 100
+MAX_LOOKUP_LINKS = 50  # per task; links_truncated says when there are more
 
 
 class TaskCreate(BaseModel):
@@ -244,6 +249,11 @@ class Task(BaseModel):
 
 class TaskList(BaseModel):
     items: list[Task]
+    next_cursor: int | None = Field(
+        default=None,
+        description="Number of the last task when more follow: send it as `after`"
+        " (order=number) or `before` (order=-number). Null on the last page.",
+    )
 
 
 class StatGroup(BaseModel):
@@ -352,6 +362,43 @@ class Dependency(BaseModel):
 
 class DependencyList(BaseModel):
     items: list[Dependency]
+
+
+class TaskDependency(BaseModel):
+    number: int
+    title: str
+    status: Status
+    dependency_type: DependencyType
+    finished: bool = Field(description="The task waited for is done or cancelled")
+
+
+class TaskEvidence(BaseModel):
+    relation: Relation
+    target_type: TargetType
+    target_ref: str
+
+
+class TaskLookupItem(BaseModel):
+    """One requested number. A number of another workspace looks exactly like an unused one."""
+
+    number: int
+    outcome: Literal["found", "not_found"]
+    task: Task | None = None
+    dependencies: list[TaskDependency] = Field(default_factory=list)
+    blocked_by: list[int] = Field(
+        default_factory=list, description="Unfinished tasks this one waits for"
+    )
+    blocked_reasons: list[Literal["status_blocked", "waiting_on_dependencies"]] = Field(
+        default_factory=list,
+        description="Only what is stored here; says nothing about a running agent or host",
+    )
+    links: list[TaskEvidence] = Field(default_factory=list)
+    links_truncated: bool = False
+
+
+class TaskLookup(BaseModel):
+    as_of: datetime
+    items: list[TaskLookupItem]
 
 
 class RemovalResult(BaseModel):
@@ -888,21 +935,125 @@ def create_app(
         filters: Filters,
         after: Annotated[
             int | None,
-            Query(ge=0, description="Cursor: return tasks numbered above this"),
+            Query(
+                ge=0,
+                le=MAX_TASK_NUMBER,
+                description="Cursor: return tasks numbered above this",
+            ),
         ] = None,
+        before: Annotated[
+            int | None,
+            Query(
+                ge=0,
+                le=MAX_TASK_NUMBER,
+                description="Cursor: return tasks numbered below this",
+            ),
+        ] = None,
+        order: Annotated[
+            Literal["number", "-number"],
+            Query(description="By task number; -number is newest first"),
+        ] = "number",
         limit: Annotated[int, Query(ge=1, le=200)] = 50,
     ) -> TaskList:
-        """Filters cover what the SQLite-era readers and writers selected; ordered by task number."""
+        """Filters cover what the SQLite-era readers and writers selected; ordered by task number.
+
+        Numbers are unique and never change, so a walk by cursor never repeats a task.
+        """
         precheck(caller, request_for(caller, "tasks.task:read", "*"), not_found=False)
         where, params = filters
         with bound(caller) as conn:
             rows = conn.execute(
                 f"SELECT {TASK_FIELDS} FROM tasks.tasks{where}"
                 " AND (%(after)s::bigint IS NULL OR legacy_id > %(after)s)"
-                " ORDER BY legacy_id LIMIT %(limit)s",
-                {**params, "after": after, "limit": limit},
+                " AND (%(before)s::bigint IS NULL OR legacy_id < %(before)s)"
+                f" ORDER BY legacy_id{' DESC' if order == '-number' else ''} LIMIT %(fetch)s",
+                {**params, "after": after, "before": before, "fetch": limit + 1},
             ).fetchall()
-        return TaskList(items=[to_task(row) for row in rows])
+        items = [to_task(row) for row in rows[:limit]]
+        return TaskList(
+            items=items, next_cursor=items[-1].number if len(rows) > limit else None
+        )
+
+    @app.get(
+        "/v1/tasks/lookup",
+        response_model=TaskLookup,
+        responses={401: {"model": Problem}, 403: {"model": Problem}},
+    )
+    def lookup_tasks(
+        caller: Caller,
+        numbers: Annotated[
+            list[Annotated[int, Field(ge=0, le=MAX_TASK_NUMBER)]],
+            Query(
+                min_length=1,
+                max_length=MAX_LOOKUP_NUMBERS,
+                description="Task numbers; a repeated number is answered once",
+            ),
+        ],
+    ) -> TaskLookup:
+        """Several tasks by number, with what each one waits for, archived tasks included.
+
+        Same single decision as the list (read on the workspace). Every requested number
+        gets an answer, in the order asked; one that is not in the caller's workspace is
+        ``not_found`` and does not fail the others.
+        """
+        precheck(caller, request_for(caller, "tasks.task:read", "*"), not_found=False)
+        wanted = list(dict.fromkeys(numbers))
+        with bound(caller) as conn:
+            clock = conn.execute("SELECT now() AS as_of").fetchone()
+            assert clock is not None
+            # nosemgrep: python.sqlalchemy.security.sqlalchemy-execute-raw-query.sqlalchemy-execute-raw-query -- TASK_FIELDS is a module constant; the values are bound as a %s parameter
+            rows = conn.execute(
+                f"SELECT {TASK_FIELDS} FROM tasks.tasks WHERE legacy_id = ANY(%s::bigint[])",
+                (wanted,),
+            ).fetchall()
+            ids = [row["id"] for row in rows]
+            waits = conn.execute(
+                "SELECT x.task_id, d.legacy_id AS number, d.title, d.status, x.dependency_type,"
+                " d.status IN ('done', 'cancelled') AS finished"
+                " FROM tasks.task_dependencies x JOIN tasks.tasks d ON d.id = x.depends_on_task_id"
+                " WHERE x.task_id = ANY(%s::uuid[]) ORDER BY d.legacy_id",
+                (ids,),
+            ).fetchall()
+            links = conn.execute(
+                "SELECT l.* FROM unnest(%s::uuid[]) AS wanted(id) CROSS JOIN LATERAL ("
+                " SELECT k.task_id, k.relation, k.target_type, k.target_ref FROM tasks.task_links k"
+                " WHERE k.task_id = wanted.id ORDER BY k.created_at, k.id LIMIT %s) l",
+                (ids, MAX_LOOKUP_LINKS + 1),
+            ).fetchall()
+        found = {row["legacy_id"]: row for row in rows}
+
+        def answer(number: int) -> TaskLookupItem:
+            row = found.get(number)
+            if row is None:
+                return TaskLookupItem(number=number, outcome="not_found")
+            dependencies = [
+                TaskDependency(**{k: v for k, v in wait.items() if k != "task_id"})
+                for wait in waits
+                if wait["task_id"] == row["id"]
+            ]
+            evidence = [
+                TaskEvidence(**{k: v for k, v in link.items() if k != "task_id"})
+                for link in links
+                if link["task_id"] == row["id"]
+            ]
+            blocked_by = [d.number for d in dependencies if not d.finished]
+            reasons: list[Literal["status_blocked", "waiting_on_dependencies"]] = []
+            if row["status"] == "blocked":
+                reasons.append("status_blocked")
+            if blocked_by and row["status"] not in ("done", "cancelled"):
+                reasons.append("waiting_on_dependencies")
+            return TaskLookupItem(
+                number=number,
+                outcome="found",
+                task=to_task(row),
+                dependencies=dependencies,
+                blocked_by=blocked_by,
+                blocked_reasons=reasons,
+                links=evidence[:MAX_LOOKUP_LINKS],
+                links_truncated=len(evidence) > MAX_LOOKUP_LINKS,
+            )
+
+        return TaskLookup(as_of=clock["as_of"], items=[answer(n) for n in wanted])
 
     @app.get(
         "/v1/tasks/stats",
@@ -940,7 +1091,10 @@ def create_app(
         response_model=Task,
         responses={401: {"model": Problem}, 404: {"model": Problem}},
     )
-    def get_by_number(caller: Caller, number: int) -> Task:
+    def get_by_number(
+        caller: Caller,
+        number: Annotated[int, Path_(ge=-MAX_TASK_NUMBER, le=MAX_TASK_NUMBER)],
+    ) -> Task:
         with bound(caller) as conn:
             # nosemgrep: python.sqlalchemy.security.sqlalchemy-execute-raw-query.sqlalchemy-execute-raw-query -- TASK_FIELDS is a module constant; the value is bound as a %s parameter
             row = conn.execute(
