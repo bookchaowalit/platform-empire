@@ -460,6 +460,16 @@
       ]
     },
     {
+      "id": "claude-task-reader",
+      "readers": [
+        "bookchaowalit/platform-mcp-aggregator:src/tools/tasks.ts"
+      ],
+      "does": "the read tools of the Solo Empire MCP (list_tasks, get_tasks, task_sync_status) for Claude; one read scope and nothing else, by the owner's decision of 2026-12-23",
+      "scopes": [
+        "tasks.task:read"
+      ]
+    },
+    {
       "id": "engagement-reader",
       "readers": [
         "infra/scripts/utils/engagement_review.py",
