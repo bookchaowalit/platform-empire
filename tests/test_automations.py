@@ -331,6 +331,15 @@ def test_provision_only_touches_the_named_automations(cluster):
         provision(cluster, ws.id, only={"no-such-automation"})
 
 
+def test_claude_task_reader_only_reads_tasks():
+    (reader,) = [
+        a for a in load_registry()["automations"] if a["id"] == "claude-task-reader"
+    ]
+    assert reader["scopes"] == ["tasks.task:read"]
+    assert "writers" not in reader
+    assert "extra_audiences" not in reader
+
+
 def test_deploy_verifier_only_reads():
     verifier = next(a for a in REGISTRY["automations"] if a["id"] == "deploy-verifier")
     assert verifier["scopes"]
