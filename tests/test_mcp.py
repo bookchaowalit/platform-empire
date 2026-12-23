@@ -186,6 +186,14 @@ def test_get_takes_a_number_or_a_uuid_but_not_both(apps, gworld, gtoken):
         asyncio.run(server.call_tool("tasks.get", {"number": 9_000_000}))
 
 
+def test_tool_schemas_stay_usable_by_model_providers(apps, gworld, gtoken):
+    server = server_for(apps, gtoken(gworld.owner, gworld.ws))
+    tools = {tool.name: tool for tool in asyncio.run(server.list_tools())}
+    for tool in tools.values():
+        assert not {"oneOf", "anyOf", "allOf"} & set(tool.input_schema), tool.name
+    assert "exactly one" in tools["tasks.get"].description
+
+
 def test_get_many_explains_waiting_and_never_claims_a_run(apps, gworld, gtoken):
     server = server_for(apps, gtoken(gworld.owner, gworld.ws))
     gate = call(server, "tasks.create", {"title": "Gate"})
@@ -243,9 +251,10 @@ def test_list_walks_past_200_tasks(cluster, apps, gworld, gtoken, newest_first):
             },
         )
         walked += [task["number"] for task in page["items"]]
-        cursor = page["next_cursor"]
-        if cursor is None:
+        if page["next_cursor"] is None:
             break
+        assert page["next_cursor"] != cursor, "the same page came back"
+        cursor = page["next_cursor"]
     assert len(walked) >= 205
     assert walked == sorted(set(walked), reverse=newest_first)
 

@@ -49,6 +49,8 @@ class TaskRef(Strict):
 
 
 class GetArgs(Strict):
+    # The "exactly one" rule is in the descriptions, not in the published schema: model
+    # providers refuse a tool whose schema has oneOf/anyOf at the top level.
     task_id: str | None = Field(
         default=None, pattern=r"^[0-9a-f-]{36}$", description="Task UUID"
     )
@@ -269,7 +271,11 @@ def build_server(
             params["before" if newest_first else "after"] = cursor
         return call(tasks, "GET", "/v1/tasks", params=params)
 
-    @tool("tasks.get", GetArgs, "Get one task by its number (as in #721) or its UUID.")
+    @tool(
+        "tasks.get",
+        GetArgs,
+        "Get one task by its number (as in #721) or its UUID (task_id): give exactly one.",
+    )
     def tasks_get(task_id: str | None = None, number: int | None = None) -> dict:
         path = f"number/{number}" if task_id is None else task_id
         return call(tasks, "GET", f"/v1/tasks/{path}")
