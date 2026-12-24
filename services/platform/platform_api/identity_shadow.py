@@ -27,7 +27,10 @@ flushes once more at a clean exit. The worker adds ``started`` when it starts an
 ``stopped`` only when its final flush succeeds; a crash (more starts than stops
 that day) can lose up to ``FLUSH_SECONDS`` of counts, so the gate does not count
 that day as clean. Before migration 0013 is applied every write fails and the
-mirror keeps working.
+mirror keeps working; the function is then looked for less and less often, down to
+once every ``MISSING_RETRY_SECONDS``, because a query every 5 s keeps the database
+compute awake around the clock. The gate is ``unknown`` until the table exists, so a
+late first write cannot make a day look clean. Any other failure is retried as above.
 """
 
 from __future__ import annotations
@@ -46,6 +49,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 import httpx
+import psycopg
 
 from empire_platform._sentry import capture
 
@@ -68,6 +72,8 @@ log = logging.getLogger("platform_api.identity_shadow")
 TIMEOUT = httpx.Timeout(2.0, connect=1.0, pool=0.5)
 QUEUE_SIZE = 256
 FLUSH_SECONDS = 5.0
+# The longest wait between tries while migration 0013 is not applied (the write function is missing).
+MISSING_RETRY_SECONDS = 3600.0
 # Counts older than this are given up when they still cannot be written (the function refuses them).
 KEEP_DAYS = 7
 Counts = dict[tuple[date, str], int]
@@ -119,16 +125,30 @@ def _today() -> date:
     return datetime.now(UTC).date()
 
 
+class MigrationMissing(Exception):
+    """Migration 0013 is not applied: neither the write function nor the table exists."""
+
+
 def record_outcome(connect: Callable[[], Any]) -> Callable[[Counts], None]:
     """A writer that adds a batch of (day, outcome) counts in one transaction; it raises on failure."""
 
     def write(counts: Counts) -> None:
         with connect() as conn:
-            for (day, outcome), n in sorted(counts.items()):
-                conn.execute(
-                    "SELECT platform.add_identity_shadow_counts(%s, %s, %s)",
-                    (day, outcome, n),
-                )
+            try:
+                for (day, outcome), n in sorted(counts.items()):
+                    conn.execute(
+                        "SELECT platform.add_identity_shadow_counts(%s, %s, %s)",
+                        (day, outcome, n),
+                    )
+            except psycopg.errors.UndefinedFunction as exc:
+                conn.rollback()
+                row = conn.execute(
+                    "SELECT to_regclass('platform.identity_shadow_daily') IS NULL AS missing"
+                ).fetchone()
+                missing = row["missing"] if isinstance(row, dict) else row and row[0]
+                if missing:
+                    raise MigrationMissing from exc
+                raise
             conn.commit()
 
     return write
@@ -153,6 +173,8 @@ class IdentityShadow:
         self._pending: Counter[tuple[date, str]] = Counter()
         self._lock = threading.Lock()
         self._write_failing = False
+        self._missing = 0  # tries in a row that found no write function
+        self._retry_at = 0.0  # monotonic; no try before this while it is missing
         self._last_flush = time.monotonic()
         self.client = client or httpx.Client(timeout=TIMEOUT, follow_redirects=False)
         self.dropped = 0
@@ -213,7 +235,7 @@ class IdentityShadow:
     def close(self) -> bool:
         """Final flush at a clean exit; ``stopped`` is written only together with the rest."""
         self.count("stopped")
-        return self.flush()
+        return self.flush(final=True)
 
     def count(self, outcome: str) -> None:
         """Add one to today's count; memory only, safe from any thread."""
@@ -222,12 +244,16 @@ class IdentityShadow:
         with self._lock:
             self._pending[(_today(), outcome)] += 1
 
-    def flush(self) -> bool:
+    def flush(self, *, final: bool = False) -> bool:
         """Write the pending counts (background worker only). On failure keep them and mark the day."""
         self._last_flush = time.monotonic()
         if self._write is None:
             return True
         today = _today()
+        if self._missing and not final and self._last_flush < self._retry_at:
+            with self._lock:  # nothing was written today either: the day is not clean
+                self._pending.setdefault((today, "write_failed"), 1)
+            return False
         with self._lock:
             batch = {
                 key: n
@@ -243,6 +269,13 @@ class IdentityShadow:
             with self._lock:
                 self._pending.update(batch)
                 self._pending[(today, "write_failed")] += 1
+            if isinstance(exc, MigrationMissing):
+                # The exponent is capped so a long wait for the migration cannot overflow the float.
+                delay = FLUSH_SECONDS * 2 ** min(self._missing, 16)
+                self._missing += 1
+                self._retry_at = time.monotonic() + min(MISSING_RETRY_SECONDS, delay)
+            else:
+                self._missing = 0
             _report("record", exc)
             if not self._write_failing:
                 log.warning(
@@ -250,6 +283,7 @@ class IdentityShadow:
                 )
             self._write_failing = True
             return False
+        self._missing = 0
         if self._write_failing:
             log.warning("identity_shadow record_recovered")
             self._write_failing = False
