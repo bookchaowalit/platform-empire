@@ -221,8 +221,7 @@ class IdentityShadow:
     def close(self) -> bool:
         """Final flush at a clean exit; ``stopped`` is written only together with the rest."""
         self.count("stopped")
-        self._missing = 0  # try now, whatever the wait
-        return self.flush()
+        return self.flush(final=True)
 
     def count(self, outcome: str) -> None:
         """Add one to today's count; memory only, safe from any thread."""
@@ -231,12 +230,12 @@ class IdentityShadow:
         with self._lock:
             self._pending[(_today(), outcome)] += 1
 
-    def flush(self) -> bool:
+    def flush(self, *, final: bool = False) -> bool:
         """Write the pending counts (background worker only). On failure keep them and mark the day."""
         self._last_flush = time.monotonic()
         if self._write is None:
             return True
-        if self._missing and self._last_flush < self._retry_at:
+        if self._missing and not final and self._last_flush < self._retry_at:
             return False
         today = _today()
         with self._lock:
