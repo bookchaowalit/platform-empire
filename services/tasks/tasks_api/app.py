@@ -1323,10 +1323,22 @@ def create_app(
             401: {"model": Problem},
             403: {"model": Problem},
             404: {"model": Problem},
+            412: {"model": Problem},
         },
     )
-    def complete_task(caller: Caller, task_id: uuid.UUID) -> Task:
+    def complete_task(
+        caller: Caller,
+        task_id: uuid.UUID,
+        if_match: Annotated[str | None, Header()] = None,
+    ) -> Task:
+        """With If-Match (the version the caller last read), a task that was
+        changed since is not completed (412)."""
+
         def apply(conn, before, execution):
+            if if_match is not None and str(before["version"]) != if_match.strip('"'):
+                raise HTTPException(
+                    status_code=412, detail={"error": "version_mismatch"}
+                )
             return conn.execute(
                 "UPDATE tasks.tasks SET status = 'done', completed_at = coalesce(completed_at, now()),"
                 " progress_percent = 100, updated_by_execution = %s WHERE id = %s"
