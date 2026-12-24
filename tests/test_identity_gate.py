@@ -343,11 +343,9 @@ def idle_day(monkeypatch, error):
 
 def test_a_missing_migration_does_not_keep_the_database_awake(monkeypatch):
     """Looking for the function every 5 s kept the compute running from 2026-12-18 on."""
-    from platform_api.identity_shadow import MISSING_RETRY_SECONDS
+    from platform_api.identity_shadow import MISSING_RETRY_SECONDS, MigrationMissing
 
-    mirror, tries, failing, now = idle_day(
-        monkeypatch, psycopg.errors.UndefinedFunction("no function")
-    )
+    mirror, tries, failing, now = idle_day(monkeypatch, MigrationMissing())
     gaps = [b - a for a, b in itertools.pairwise(tries)]
     assert gaps[:3] == [5.0, 10.0, 20.0]
     assert max(gaps) == MISSING_RETRY_SECONDS
@@ -363,6 +361,37 @@ def test_a_missing_migration_does_not_keep_the_database_awake(monkeypatch):
     mirror.count("match")
     assert mirror.flush() is True  # and every flush writes again
     assert len(tries) == before + 3
+
+
+@pytest.mark.parametrize("table_missing", [True, False])
+def test_only_a_missing_table_counts_as_a_missing_migration(
+    cluster, clean_counts, table_missing
+):
+    """With the table there, old clean days are still readable: the retry stays quick."""
+    from platform_api.identity_shadow import MigrationMissing
+
+    renames = [
+        (
+            "FUNCTION platform.{}(date, text, bigint)",
+            "add_identity_shadow_counts",
+        )
+    ]
+    if table_missing:
+        renames.append(("TABLE platform.{}", "identity_shadow_daily"))
+    for kind, name in renames:
+        superuser(cluster, f"ALTER {kind.format(name)} RENAME TO {name}_hidden")
+    try:
+        write = record_outcome(lambda: cluster.connect("tasks_api"))
+        expected = (
+            MigrationMissing if table_missing else psycopg.errors.UndefinedFunction
+        )
+        with pytest.raises(expected):
+            write(Counter({(datetime.now(UTC).date(), "match"): 1}))
+    finally:
+        for kind, name in renames:
+            superuser(
+                cluster, f"ALTER {kind.format(name + '_hidden')} RENAME TO {name}"
+            )
 
 
 def test_any_other_failure_is_retried_at_every_flush(monkeypatch):
@@ -394,11 +423,8 @@ def test_a_failed_write_is_kept_and_marks_the_day(caplog):
     assert identity_gate(daily, today + timedelta(days=1))["days"] == 0
 
 
-def test_mirror_serves_before_the_migration_and_catches_up(
-    cluster, clean_counts, monkeypatch
-):
+def test_mirror_serves_before_the_migration_and_catches_up(cluster, clean_counts):
     """tasks-api may deploy before migration 0013: counting fails, the mirror goes on."""
-    monkeypatch.setattr("platform_api.identity_shadow.FLUSH_SECONDS", 0.0)
     superuser(
         cluster,
         "ALTER FUNCTION platform.add_identity_shadow_counts(date, text, bigint)"

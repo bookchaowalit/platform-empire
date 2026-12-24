@@ -125,16 +125,30 @@ def _today() -> date:
     return datetime.now(UTC).date()
 
 
+class MigrationMissing(Exception):
+    """Migration 0013 is not applied: neither the write function nor the table exists."""
+
+
 def record_outcome(connect: Callable[[], Any]) -> Callable[[Counts], None]:
     """A writer that adds a batch of (day, outcome) counts in one transaction; it raises on failure."""
 
     def write(counts: Counts) -> None:
         with connect() as conn:
-            for (day, outcome), n in sorted(counts.items()):
-                conn.execute(
-                    "SELECT platform.add_identity_shadow_counts(%s, %s, %s)",
-                    (day, outcome, n),
-                )
+            try:
+                for (day, outcome), n in sorted(counts.items()):
+                    conn.execute(
+                        "SELECT platform.add_identity_shadow_counts(%s, %s, %s)",
+                        (day, outcome, n),
+                    )
+            except psycopg.errors.UndefinedFunction as exc:
+                conn.rollback()
+                row = conn.execute(
+                    "SELECT to_regclass('platform.identity_shadow_daily') IS NULL AS missing"
+                ).fetchone()
+                missing = row["missing"] if isinstance(row, dict) else row and row[0]
+                if missing:
+                    raise MigrationMissing from exc
+                raise
             conn.commit()
 
     return write
@@ -253,7 +267,7 @@ class IdentityShadow:
             with self._lock:
                 self._pending.update(batch)
                 self._pending[(today, "write_failed")] += 1
-            if isinstance(exc, psycopg.errors.UndefinedFunction):
+            if isinstance(exc, MigrationMissing):
                 # The exponent is capped so a long wait for the migration cannot overflow the float.
                 delay = FLUSH_SECONDS * 2 ** min(self._missing, 16)
                 self._missing += 1
