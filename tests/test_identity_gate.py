@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import logging
 from collections import Counter
 from datetime import UTC, date, datetime, timedelta
@@ -12,7 +13,6 @@ import pytest
 from platform_api.identity_shadow import IdentityShadow, record_outcome
 
 from empire_platform.monitor import evaluate, gate_line, identity_gate, run, snapshot
-import itertools
 
 TODAY = date(2026, 12, 18)
 
@@ -317,6 +317,32 @@ def test_an_unclean_restart_is_not_a_clean_day():
     }
     findings = evaluate(snap, None, None, None, now)[0]
     assert "1 unclean restarts" in findings[0].detail
+
+
+def test_a_day_counts_only_when_its_last_counts_can_have_landed(
+    cluster, clean_counts, tmp_path
+):
+    """A failed write is retried up to an hour later: just after midnight the 14th day is not over."""
+    today = datetime.now(UTC).date()
+    for back in range(1, 15):
+        superuser(
+            cluster,
+            "INSERT INTO platform.identity_shadow_daily (day, outcome, n) VALUES (%s, 'match', 500)",
+            (today - timedelta(days=back),),
+        )
+    midnight = datetime(today.year, today.month, today.day, tzinfo=UTC)
+    early = run(cluster, None, tmp_path, now=midnight + timedelta(minutes=30))
+    assert early["identity_gate"]["passed"] is False
+    assert early["identity_gate"]["days"] == 13
+    settled = run(cluster, None, tmp_path, now=midnight + timedelta(minutes=70))
+    assert settled["identity_gate"]["passed"] is True
+
+
+def test_a_failure_after_the_settled_day_still_restarts_the_count():
+    daily = days(TODAY - timedelta(days=14), 14, match=500)
+    daily[(TODAY + timedelta(days=1)).isoformat()] = {"mismatch": 1}
+    gate = identity_gate(daily, TODAY)
+    assert (gate["days"], gate["passed"]) == (0, False)
 
 
 def test_a_write_that_keeps_failing_is_tried_ever_less_often(monkeypatch):
