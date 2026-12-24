@@ -14,7 +14,14 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8", "pgserver>=0.1.4", "httpx>=0.27", "jsonschema>=4.23"]
+dev = [
+    "pytest>=8",
+    "pgserver>=0.1.4",
+    "httpx>=0.27",
+    "jsonschema>=4.23",
+    # The real identity service: without it the tenancy, client and shadow tests are skipped.
+    "platform-identity @ git+https://github.com/bookchaowalit-backend/platform-identity@017f0c2e585c544eecd7b85502c9944c0257637b",
+]
 
 [project.scripts]
 empire-db = "empire_platform.devdb:main"
