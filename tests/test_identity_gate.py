@@ -394,6 +394,24 @@ def test_only_a_missing_table_counts_as_a_missing_migration(
             )
 
 
+def test_a_day_that_began_during_the_wait_is_not_clean(monkeypatch):
+    """The migration lands after midnight, before the next try: the new day had a gap too."""
+    from platform_api import identity_shadow
+
+    day = [TODAY]
+    monkeypatch.setattr(identity_shadow, "_today", lambda: day[0])
+    mirror, _, failing, now = idle_day(monkeypatch, identity_shadow.MigrationMissing())
+    day[0] = TODAY + timedelta(days=1)
+    assert mirror.flush() is False  # still waiting
+    written = {}
+    mirror._write = written.update
+    failing[0] = None
+    now[0] += identity_shadow.MISSING_RETRY_SECONDS
+    assert mirror.flush() is True
+    assert written[(TODAY, "write_failed")] >= 1
+    assert written[(TODAY + timedelta(days=1), "write_failed")] == 1
+
+
 def test_any_other_failure_is_retried_at_every_flush(monkeypatch):
     """The gate relies on a mismatch landing soon after the database is back."""
     _, tries, _, _ = idle_day(monkeypatch, psycopg.OperationalError("database down"))

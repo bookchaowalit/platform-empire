@@ -249,9 +249,11 @@ class IdentityShadow:
         self._last_flush = time.monotonic()
         if self._write is None:
             return True
-        if self._missing and not final and self._last_flush < self._retry_at:
-            return False
         today = _today()
+        if self._missing and not final and self._last_flush < self._retry_at:
+            with self._lock:  # nothing was written today either: the day is not clean
+                self._pending.setdefault((today, "write_failed"), 1)
+            return False
         with self._lock:
             batch = {
                 key: n
