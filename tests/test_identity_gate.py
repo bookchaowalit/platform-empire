@@ -319,70 +319,59 @@ def test_an_unclean_restart_is_not_a_clean_day():
     assert "1 unclean restarts" in findings[0].detail
 
 
-def test_a_day_counts_only_when_its_last_counts_can_have_landed(
-    cluster, clean_counts, tmp_path
-):
-    """A failed write is retried up to an hour later: just after midnight the 14th day is not over."""
-    today = datetime.now(UTC).date()
-    for back in range(1, 15):
-        superuser(
-            cluster,
-            "INSERT INTO platform.identity_shadow_daily (day, outcome, n) VALUES (%s, 'match', 500)",
-            (today - timedelta(days=back),),
-        )
-    midnight = datetime(today.year, today.month, today.day, tzinfo=UTC)
-    early = run(cluster, None, tmp_path, now=midnight + timedelta(minutes=30))
-    assert early["identity_gate"]["passed"] is False
-    assert early["identity_gate"]["days"] == 13
-    settled = run(cluster, None, tmp_path, now=midnight + timedelta(minutes=70))
-    assert settled["identity_gate"]["passed"] is True
-
-
-def test_a_failure_after_the_settled_day_still_restarts_the_count():
-    daily = days(TODAY - timedelta(days=14), 14, match=500)
-    daily[(TODAY + timedelta(days=1)).isoformat()] = {"mismatch": 1}
-    gate = identity_gate(daily, TODAY)
-    assert (gate["days"], gate["passed"]) == (0, False)
-
-
-def test_a_write_that_keeps_failing_is_tried_ever_less_often(monkeypatch):
-    """Retrying every 5 s kept the database compute awake around the clock from 2026-12-18."""
+def idle_day(monkeypatch, error):
+    """The mirror and the times it tried to write in one idle day of ``error``, looking every 5 s."""
     from platform_api import identity_shadow
 
     now = [1000.0]
     monkeypatch.setattr(identity_shadow.time, "monotonic", lambda: now[0])
     tries = []
-    broken = [True]
+    failing = [error]
 
     def writer(counts):
         tries.append(now[0])
-        if broken[0]:
-            raise psycopg.OperationalError("relation does not exist")
+        if failing[0]:
+            raise failing[0]
 
     mirror = ok_mirror(start=False, record=writer)
     mirror.count("match")
-    for _ in range(24 * 60 * 12):  # one idle day, the worker looking every 5 s
+    for _ in range(24 * 60 * 12):
         mirror.flush()
         now[0] += identity_shadow.FLUSH_SECONDS
+    return mirror, tries, failing, now
+
+
+def test_a_missing_migration_does_not_keep_the_database_awake(monkeypatch):
+    """Looking for the function every 5 s kept the compute running from 2026-12-18 on."""
+    from platform_api.identity_shadow import MISSING_RETRY_SECONDS
+
+    mirror, tries, failing, now = idle_day(
+        monkeypatch, psycopg.errors.UndefinedFunction("no function")
+    )
     gaps = [b - a for a, b in itertools.pairwise(tries)]
     assert gaps[:3] == [5.0, 10.0, 20.0]
-    assert max(gaps) == identity_shadow.MAX_RETRY_SECONDS
+    assert max(gaps) == MISSING_RETRY_SECONDS
     assert len(tries) < 40  # it was 17,280 a day
 
     before = len(tries)
-    assert mirror.close() is False  # a clean exit tries once more at once
+    assert mirror.close() is False  # a clean exit tries at once
     assert len(tries) == before + 1
 
-    broken[0] = False
-    now[0] += identity_shadow.MAX_RETRY_SECONDS
+    failing[0] = None  # the migration is applied
+    now[0] += MISSING_RETRY_SECONDS
     assert mirror.flush() is True
     mirror.count("match")
-    assert mirror.flush() is True  # back to writing at every flush
+    assert mirror.flush() is True  # and every flush writes again
     assert len(tries) == before + 3
 
 
-def test_a_failed_write_is_kept_and_marks_the_day(caplog, monkeypatch):
-    monkeypatch.setattr("platform_api.identity_shadow.FLUSH_SECONDS", 0.0)
+def test_any_other_failure_is_retried_at_every_flush(monkeypatch):
+    """The gate relies on a mismatch landing soon after the database is back."""
+    _, tries, _, _ = idle_day(monkeypatch, psycopg.OperationalError("database down"))
+    assert len(tries) == 24 * 60 * 12
+
+
+def test_a_failed_write_is_kept_and_marks_the_day(caplog):
     attempts = []
 
     def writer(counts):

@@ -198,11 +198,6 @@ def unclean_restarts(counts: dict[str, int]) -> int:
     return max(0, counts.get("started", 0) - counts.get("stopped", 0))
 
 
-# tasks-api retries a failing count write at most an hour apart (identity_shadow.MAX_RETRY_SECONDS), so
-# a day's last counts can land up to an hour after midnight UTC: until then the day is not over.
-IDENTITY_GATE_SETTLE = timedelta(minutes=65)
-
-
 def identity_gate(
     daily: dict[str, dict[str, int]] | None, today: date
 ) -> dict[str, Any] | None:
@@ -240,7 +235,7 @@ def identity_gate(
         days += 1
         day -= timedelta(days=1)
     failed_days = sorted(d for d in daily if failures(date.fromisoformat(d)))
-    if any(d >= today.isoformat() for d in failed_days):
+    if failures(today):
         days, last_day = 0, today + timedelta(days=IDENTITY_GATE_DAYS)
     else:
         last_day = today + timedelta(days=IDENTITY_GATE_DAYS - days - 1)
@@ -461,20 +456,17 @@ def run(
     api: str | None,
     state_dir: Path = STATE_DIR,
     tokens_dir: Path | None = None,
-    now: datetime | None = None,
 ) -> dict[str, Any]:
     state_dir.mkdir(parents=True, exist_ok=True)
     state_path = state_dir / "state.json"
     state = json.loads(state_path.read_text()) if state_path.exists() else {}
     current = snapshot(cluster)
     current["tokens"] = token_expiries(tokens_dir)
-    now = now or datetime.now(UTC)
+    now = datetime.now(UTC)
     findings, down_since = evaluate(
         current, state.get("snapshot"), probe(api), state.get("api_down_since"), now
     )
-    gate = identity_gate(
-        current.get("identity_shadow_daily", {}), (now - IDENTITY_GATE_SETTLE).date()
-    )
+    gate = identity_gate(current.get("identity_shadow_daily", {}), now.date())
     announced = bool(state.get("identity_gate_announced"))
     if gate and gate["passed"] and not announced:
         findings.append(

@@ -22,14 +22,15 @@ consecutive days without a mismatch or identity error. Counts are kept in memory
 and written only by the background worker (``record_outcome`` builds the writer),
 never on a request thread. A failed write keeps its counts for the next try and
 adds ``write_failed`` for that day, so the gate never counts a day with lost
-counts as clean. After a failed write the worker waits ``FLUSH_SECONDS``, then twice as long
-after each further failure, up to ``MAX_RETRY_SECONDS``: a write that cannot succeed (migration
-0013 not applied) must not keep the database compute awake around the clock. It flushes once
-more at a clean exit. The worker adds ``started`` when it starts and
+counts as clean. The worker retries every ``FLUSH_SECONDS`` even when idle and
+flushes once more at a clean exit. The worker adds ``started`` when it starts and
 ``stopped`` only when its final flush succeeds; a crash (more starts than stops
-that day) can lose the counts not written yet, so the gate does not count
+that day) can lose up to ``FLUSH_SECONDS`` of counts, so the gate does not count
 that day as clean. Before migration 0013 is applied every write fails and the
-mirror keeps working.
+mirror keeps working; the function is then looked for less and less often, down to
+once every ``MISSING_RETRY_SECONDS``, because a query every 5 s keeps the database
+compute awake around the clock. The gate is ``unknown`` until the table exists, so a
+late first write cannot make a day look clean. Any other failure is retried as above.
 """
 
 from __future__ import annotations
@@ -48,6 +49,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 import httpx
+import psycopg
 
 from empire_platform._sentry import capture
 
@@ -70,9 +72,8 @@ log = logging.getLogger("platform_api.identity_shadow")
 TIMEOUT = httpx.Timeout(2.0, connect=1.0, pool=0.5)
 QUEUE_SIZE = 256
 FLUSH_SECONDS = 5.0
-# The longest wait between tries of a failing write. Neon suspends a compute after 5 idle minutes and the
-# free plan pays for about 13 active hours a day: retrying every 5 s kept it awake from 2026-12-18.
-MAX_RETRY_SECONDS = 3600.0
+# The longest wait between tries while migration 0013 is not applied (the write function is missing).
+MISSING_RETRY_SECONDS = 3600.0
 # Counts older than this are given up when they still cannot be written (the function refuses them).
 KEEP_DAYS = 7
 Counts = dict[tuple[date, str], int]
@@ -158,8 +159,8 @@ class IdentityShadow:
         self._pending: Counter[tuple[date, str]] = Counter()
         self._lock = threading.Lock()
         self._write_failing = False
-        self._failures = 0  # failed writes in a row
-        self._retry_at = 0.0  # monotonic; a failing write waits until then
+        self._missing = 0  # tries in a row that found no write function
+        self._retry_at = 0.0  # monotonic; no try before this while it is missing
         self._last_flush = time.monotonic()
         self.client = client or httpx.Client(timeout=TIMEOUT, follow_redirects=False)
         self.dropped = 0
@@ -220,7 +221,8 @@ class IdentityShadow:
     def close(self) -> bool:
         """Final flush at a clean exit; ``stopped`` is written only together with the rest."""
         self.count("stopped")
-        return self.flush(final=True)
+        self._missing = 0  # try now, whatever the wait
+        return self.flush()
 
     def count(self, outcome: str) -> None:
         """Add one to today's count; memory only, safe from any thread."""
@@ -229,15 +231,12 @@ class IdentityShadow:
         with self._lock:
             self._pending[(_today(), outcome)] += 1
 
-    def flush(self, *, final: bool = False) -> bool:
-        """Write the pending counts (background worker only). On failure keep them and mark the day.
-
-        While a write keeps failing, calls before the next try is due do nothing (``final`` tries anyway).
-        """
+    def flush(self) -> bool:
+        """Write the pending counts (background worker only). On failure keep them and mark the day."""
         self._last_flush = time.monotonic()
         if self._write is None:
             return True
-        if self._failures and not final and self._last_flush < self._retry_at:
+        if self._missing and self._last_flush < self._retry_at:
             return False
         today = _today()
         with self._lock:
@@ -255,10 +254,13 @@ class IdentityShadow:
             with self._lock:
                 self._pending.update(batch)
                 self._pending[(today, "write_failed")] += 1
-            # The exponent is capped so a long outage cannot overflow the float.
-            delay = FLUSH_SECONDS * 2 ** min(self._failures, 16)
-            self._failures += 1
-            self._retry_at = time.monotonic() + min(MAX_RETRY_SECONDS, delay)
+            if isinstance(exc, psycopg.errors.UndefinedFunction):
+                # The exponent is capped so a long wait for the migration cannot overflow the float.
+                delay = FLUSH_SECONDS * 2 ** min(self._missing, 16)
+                self._missing += 1
+                self._retry_at = time.monotonic() + min(MISSING_RETRY_SECONDS, delay)
+            else:
+                self._missing = 0
             _report("record", exc)
             if not self._write_failing:
                 log.warning(
@@ -266,7 +268,7 @@ class IdentityShadow:
                 )
             self._write_failing = True
             return False
-        self._failures = 0
+        self._missing = 0
         if self._write_failing:
             log.warning("identity_shadow record_recovered")
             self._write_failing = False
