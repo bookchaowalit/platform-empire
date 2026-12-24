@@ -12,6 +12,7 @@ import pytest
 from platform_api.identity_shadow import IdentityShadow, record_outcome
 
 from empire_platform.monitor import evaluate, gate_line, identity_gate, run, snapshot
+import itertools
 
 TODAY = date(2026, 12, 18)
 
@@ -318,7 +319,44 @@ def test_an_unclean_restart_is_not_a_clean_day():
     assert "1 unclean restarts" in findings[0].detail
 
 
-def test_a_failed_write_is_kept_and_marks_the_day(caplog):
+def test_a_write_that_keeps_failing_is_tried_ever_less_often(monkeypatch):
+    """Retrying every 5 s kept the database compute awake around the clock from 2026-12-18."""
+    from platform_api import identity_shadow
+
+    now = [1000.0]
+    monkeypatch.setattr(identity_shadow.time, "monotonic", lambda: now[0])
+    tries = []
+    broken = [True]
+
+    def writer(counts):
+        tries.append(now[0])
+        if broken[0]:
+            raise psycopg.OperationalError("relation does not exist")
+
+    mirror = ok_mirror(start=False, record=writer)
+    mirror.count("match")
+    for _ in range(24 * 60 * 12):  # one idle day, the worker looking every 5 s
+        mirror.flush()
+        now[0] += identity_shadow.FLUSH_SECONDS
+    gaps = [b - a for a, b in itertools.pairwise(tries)]
+    assert gaps[:3] == [5.0, 10.0, 20.0]
+    assert max(gaps) == identity_shadow.MAX_RETRY_SECONDS
+    assert len(tries) < 40  # it was 17,280 a day
+
+    before = len(tries)
+    assert mirror.close() is False  # a clean exit tries once more at once
+    assert len(tries) == before + 1
+
+    broken[0] = False
+    now[0] += identity_shadow.MAX_RETRY_SECONDS
+    assert mirror.flush() is True
+    mirror.count("match")
+    assert mirror.flush() is True  # back to writing at every flush
+    assert len(tries) == before + 3
+
+
+def test_a_failed_write_is_kept_and_marks_the_day(caplog, monkeypatch):
+    monkeypatch.setattr("platform_api.identity_shadow.FLUSH_SECONDS", 0.0)
     attempts = []
 
     def writer(counts):
@@ -341,8 +379,11 @@ def test_a_failed_write_is_kept_and_marks_the_day(caplog):
     assert identity_gate(daily, today + timedelta(days=1))["days"] == 0
 
 
-def test_mirror_serves_before_the_migration_and_catches_up(cluster, clean_counts):
+def test_mirror_serves_before_the_migration_and_catches_up(
+    cluster, clean_counts, monkeypatch
+):
     """tasks-api may deploy before migration 0013: counting fails, the mirror goes on."""
+    monkeypatch.setattr("platform_api.identity_shadow.FLUSH_SECONDS", 0.0)
     superuser(
         cluster,
         "ALTER FUNCTION platform.add_identity_shadow_counts(date, text, bigint)"
