@@ -31,8 +31,16 @@ fails with `neon:empire-platform used 81 of 100 CU-hours and stops around 2026-1
    log only its first failure (`identity_shadow record_failed`), not every retry. In December it was
    one every 5 seconds: tasks-api wrote to a table whose migration was not applied (fixed in
    [pull request 70](https://github.com/bookchaowalit/platform-empire/pull/70)).
-4. **Who asks on a schedule?** Look at the times of the requests in the tasks-api log, without `/health` (it does
-   not touch the database). Jobs that run at different minutes keep it awake between them.
+4. **Is a transaction left open?** A session that is `idle in transaction` keeps the database awake without new
+   queries. Look for old ones:
+
+   ```sql
+   SELECT pid, usename, state, xact_start FROM pg_stat_activity
+   WHERE datname = 'empire' AND xact_start < now() - interval '5 minutes';
+   ```
+5. **Who asks on a schedule?** Look at the times of the requests in the tasks-api log, without `/health` (it does
+   not touch the database). Jobs that run at different minutes keep it awake between them. Some jobs
+   connect without tasks-api, such as `tasks-publisher` on Railway (hourly, at :05), and the identity service has its own log.
 
 Reading the database wakes it too: do not leave a console or a dashboard refreshing.
 
@@ -43,7 +51,8 @@ Reading the database wakes it too: do not leave a console or a dashboard refresh
   `openbot-mirror`, `paperclip-task-sync`, `agent-runs-publish` and `decision-desk`. A new job that reads tasks
   belongs in the same minute.
 - For the rest of a month that will not last, run them every 20 minutes with a systemd drop-in
-  (`~/.config/systemd/user/<timer>.d/*.conf` with an empty `OnCalendar=` line, then the new one), and
+  (`~/.config/systemd/user/<timer>.d/*.conf` with an empty `OnCalendar=` line, then the new one;
+  keep each job's own second, since `agent-tasks-wake` and `agent-tasks` share a lock), and
   remove it on the 1st. After adding and after removing it run `systemctl --user daemon-reload`, restart the
   timers, and check the next times with `systemctl --user list-timers`.
 
