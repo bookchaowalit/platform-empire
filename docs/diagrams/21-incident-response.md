@@ -34,7 +34,7 @@ flowchart TD
   PM --> BLS2["backlog-sync files source turns decided actions into tasks"]
 ```
 
-Sources: `docs/runbooks/cell-executions-and-tokens.md`, `docs/runbooks/recovery.md`, `docs/runbooks/remote-mcp.md` (Kill switch), `README.md` (roll back by redeploying an earlier deployment), `src/empire_platform/backlog_sync.py` (Sentry + incident review sources), `src/empire_platform/monitor.py` (`notify`), ops record: neon-platform-quota (2026-11-03), ops record: prod-baseline-monitoring-backups (2026-11-03), ops record: railway-deploy-approval-gate (2026-11-03)
+Sources: `docs/runbooks/cell-executions-and-tokens.md`, `docs/runbooks/database-hours.md`, `docs/runbooks/recovery.md`, `docs/runbooks/remote-mcp.md` (Kill switch), `README.md` (roll back by redeploying an earlier deployment), `src/empire_platform/backlog_sync.py` (Sentry + incident review sources), `src/empire_platform/monitor.py` (`notify`), ops record: neon-platform-quota (2026-11-03), ops record: prod-baseline-monitoring-backups (2026-11-03), ops record: railway-deploy-approval-gate (2026-11-03)
 
 ## Past incidents ที่บันทึกใน repo
 
@@ -43,6 +43,7 @@ Sources: `docs/runbooks/cell-executions-and-tokens.md`, `docs/runbooks/recovery.
 | 2026-10-09 | `pg_dump` traceback printed the migrator URL | migrator password rotated via Neon API; errors redacted (`tasks-cutover-and-rollback.md`) |
 | 2026-10-09 | tests wrote to production for ~10 min (63 test tasks) | found via outbox and execution log, reverted through the API; tests isolated with `EMPIRE_CLIENT_CONFIG` |
 | 2026-10-28 | Neon compute quota exhausted, every cell 503 | publisher moved to hourly cron (PR #16); owner waited for 11-01 reset (ops record neon-platform-quota) |
+| 2026-12-24 | tasks-api retried a write to a missing table every 5 s; the database had not slept since 12-18 and would have run out about 12-28 | retry slowed (PR #70), task timers aligned, daily projection added (`docs/runbooks/database-hours.md`) |
 
 ## Open questions
 
