@@ -1493,14 +1493,32 @@ def test_notify_sentry_caps_new_alerts_and_stops_on_missing_scope(monkeypatch):
     }
     limit = sync.NOTIFY_LIMIT
     counts = sync.notify_sentry(env, items, TODAY)
-    assert counts == {"queued": limit, "existing": 0, "failed": 0, "deferred": 2}
+    assert counts == {
+        "queued": limit,
+        "existing": 0,
+        "failed": 0,
+        "refused": 0,
+        "deferred": 2,
+    }
     # the next run walks past the stored ones and queues the last two
     counts = sync.notify_sentry(env, items, TODAY)
-    assert counts == {"queued": 2, "existing": limit, "failed": 0, "deferred": 0}
+    assert counts == {
+        "queued": 2,
+        "existing": limit,
+        "failed": 0,
+        "refused": 0,
+        "deferred": 0,
+    }
     sent.clear()
     env["EMPIRE_NOTIFICATIONS_API"] = "https://denied.example"
     counts = sync.notify_sentry(env, items, TODAY)
-    assert counts == {"queued": 0, "existing": 0, "failed": 1, "deferred": 0}
+    assert counts == {
+        "queued": 0,
+        "existing": 0,
+        "failed": 1,
+        "refused": 1,
+        "deferred": 0,
+    }
     assert len(sent) == 1
 
 
@@ -1517,3 +1535,42 @@ def test_notify_sentry_stops_at_the_first_outage_error(monkeypatch):
     counts = sync.notify_sentry(env, items, TODAY)
     assert counts["failed"] == 1
     assert len(calls) == 1
+
+
+@pytest.mark.parametrize(
+    ("status", "code"),
+    [(401, 1), (403, 1), (404, 1), (422, 1), (429, 0), (503, 0), (201, 0)],
+)
+def test_a_refused_alert_fails_the_run_and_an_outage_does_not(
+    monkeypatch, status, code
+):
+    def post(url, **kwargs):
+        request = httpx.Request("POST", url)
+        return httpx.Response(status, json={"outcome": "created"}, request=request)
+
+    beats = []
+    monkeypatch.setattr(sync.httpx, "post", post)
+    monkeypatch.setattr(sync, "collect", lambda *a, **k: [recent()])
+    monkeypatch.setattr(sync, "sentry_alerts", lambda *a: [{"dedupe_key": "k"}])
+    monkeypatch.setattr(sync, "apply", lambda *a, **k: None)
+    monkeypatch.setattr(sync, "heartbeat", lambda _env, ok, detail: beats.append(ok))
+    env = {
+        "EMPIRE_NOTIFICATIONS_API": "https://n.example",
+        "EMPIRE_TASKS_API_URL": "https://t.example",
+        "BACKLOG_SYNC_TOKEN": "t",
+        "SENTRY_AUTH_TOKEN": "s",
+    }
+    assert sync.main(["--sources", "sentry"], env=env) == code
+    assert beats == [code == 0]
+
+
+def test_a_run_without_alerts_configured_stays_green(monkeypatch):
+    monkeypatch.setattr(sync, "collect", lambda *a, **k: [recent()])
+    monkeypatch.setattr(sync, "apply", lambda *a, **k: None)
+    monkeypatch.setattr(sync, "heartbeat", lambda *a: None)
+    env = {
+        "EMPIRE_TASKS_API_URL": "https://t.example",
+        "BACKLOG_SYNC_TOKEN": "t",
+        "SENTRY_AUTH_TOKEN": "s",
+    }
+    assert sync.main(["--sources", "sentry"], env=env) == 0

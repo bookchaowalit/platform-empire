@@ -913,7 +913,7 @@ def notify_sentry(
     token = env.get("BACKLOG_SYNC_TOKEN", "").strip()
     if not api or not token or urllib.parse.urlsplit(api).scheme != "https":
         return None
-    counts = {"queued": 0, "existing": 0, "failed": 0, "deferred": 0}
+    counts = {"queued": 0, "existing": 0, "failed": 0, "refused": 0, "deferred": 0}
     bodies = sentry_alerts(items, today)
     for n, body in enumerate(bodies):
         if counts["queued"] >= NOTIFY_LIMIT:
@@ -951,9 +951,11 @@ def notify_sentry(
                     }
                 )
             )
-            if status is None or status in (401, 403) or status >= 500:
-                # Unreachable, slow or failing, or the token lacks the scope (before the
-                # rotation): stop here so an outage never eats the run's time budget.
+            if status is not None and 400 <= status < 500 and status not in (408, 429):
+                counts["refused"] += 1  # the same answer next run
+            if status is None or status in (401, 403, 404) or status >= 500:
+                # Unreachable, slow or failing, or refused (the token lacks the scope, or
+                # the address skips the API gateway): stop here so an outage never eats the run's time budget.
                 # The dedupe key makes the next run try again.
                 break
     return counts
@@ -1371,12 +1373,15 @@ def main(argv: list[str] | None = None, env: Mapping[str, str] | None = None) ->
         if not args.dry_run and (counts := notify_sentry(env, items)):
             print(json.dumps({"event": "backlog.notify", **counts}))
             report.counts["notify_failed"] = counts["failed"]
+            report.counts["notify_refused"] = counts["refused"]
     finally:
         github_clients = list({id(c): c for c in (gh or {}).values()}.values())
         for client in (*github_clients, app_client, sentry, tasks):
             if client is not None:
                 client.close()
-    ok = report.counts["errors"] == 0
+    # A refusal does not heal by itself: the heartbeat must say so, or no Sentry alert
+    # reaches the owner and nobody notices (2026-12-17 to 12-25). An outage does heal.
+    ok = report.counts["errors"] == 0 and not report.counts.get("notify_refused")
     print(
         json.dumps(
             {"event": "backlog.run", "dry_run": args.dry_run, "ok": ok, **report.counts}
@@ -1388,6 +1393,8 @@ def main(argv: list[str] | None = None, env: Mapping[str, str] | None = None) ->
             detail += f" rate_limited={report.counts['rate_limited']}"
         if report.counts.get("notify_failed"):
             detail += f" notify_failed={report.counts['notify_failed']}"
+        if report.counts.get("notify_refused"):
+            detail += " notify_refused"
         heartbeat(env, ok, detail)
     return 0 if ok else 1
 
