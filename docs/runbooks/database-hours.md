@@ -18,7 +18,7 @@ fails with `neon:empire-platform used 81 of 100 CU-hours and stops around 2026-1
 ## Find what keeps it awake
 
 1. **Does it sleep at all?** In the Neon console, open the project, Monitoring, or read its operations: `suspend_compute`
-   should appear many times a day. None for days means something asks all the time. Note when the last one was.
+   should appear many times a day. If the project is active now and has none for days, something asks all the time. Note when the last one was.
 2. **What changed then?** Compare that moment with the deployments of tasks-api, the identity service and the cells.
 3. **Is something failing in a loop?** Read twice, a minute apart:
 
@@ -26,8 +26,9 @@ fails with `neon:empire-platform used 81 of 100 CU-hours and stops around 2026-1
    SELECT xact_commit, xact_rollback FROM pg_stat_database WHERE datname = 'empire';
    ```
 
-   Reads roll back too, so a rising count alone proves nothing. Rollbacks at an even beat while no requests come
-   in point to a retry loop: look for the error that repeats at that beat in the tasks-api log. In December it was
+   Reads roll back too, so a rising count alone proves nothing. A count that rises while no requests come in
+   points to a retry loop. Look for the first warning in the tasks-api log or the exception in Sentry: a loop may
+   log only its first failure (`identity_shadow record_failed`), not every retry. In December it was
    one every 5 seconds: tasks-api wrote to a table whose migration was not applied (fixed in
    [pull request 70](https://github.com/bookchaowalit/platform-empire/pull/70)).
 4. **Who asks on a schedule?** Look at the times of the requests in the tasks-api log, without `/health` (it does
@@ -48,8 +49,8 @@ Reading the database wakes it too: do not leave a console or a dashboard refresh
 
 Then check that it lasts. Awake hours left = (100 minus the CU-hours used) times 4. One wake-up costs at least
 5 minutes, so jobs every 20 minutes alone take 6 awake hours (1.5 CU-hours) a day, before any other traffic.
-Measure a day's use after the change; if the hours left are fewer than the days left need, tell the owner before
-it stops, not after.
+Compare that at once with the days left and with the latest daily use; if either says it stops before the 1st,
+tell the owner now. Measure again a day later.
 
 ## When it has stopped
 
