@@ -26,8 +26,9 @@ fails with `neon:empire-platform used 81 of 100 CU-hours and stops around 2026-1
    SELECT xact_commit, xact_rollback FROM pg_stat_database WHERE datname = 'empire';
    ```
 
-   Rollbacks that climb by themselves are a retry loop. In December it was one every 5 seconds: tasks-api
-   wrote to a table whose migration was not applied (fixed in
+   Reads roll back too, so a rising count alone proves nothing. Rollbacks at an even beat while no requests come
+   in point to a retry loop: look for the error that repeats at that beat in the tasks-api log. In December it was
+   one every 5 seconds: tasks-api wrote to a table whose migration was not applied (fixed in
    [pull request 70](https://github.com/bookchaowalit/platform-empire/pull/70)).
 4. **Who asks on a schedule?** Look at the times of the requests in the tasks-api log, without `/health` (it does
    not touch the database). Jobs that run at different minutes keep it awake between them.
@@ -42,9 +43,13 @@ Reading the database wakes it too: do not leave a console or a dashboard refresh
   belongs in the same minute.
 - For the rest of a month that will not last, run them every 20 minutes with a systemd drop-in
   (`~/.config/systemd/user/<timer>.d/*.conf` with an empty `OnCalendar=` line, then the new one), and
-  remove it on the 1st.
+  remove it on the 1st. After adding and after removing it run `systemctl --user daemon-reload`, restart the
+  timers, and check the next times with `systemctl --user list-timers`.
 
-How long it lasts: hours left = 100 minus the CU-hours used; awake time left = that times 4.
+Then check that it lasts. Awake hours left = (100 minus the CU-hours used) times 4. One wake-up costs at least
+5 minutes, so jobs every 20 minutes alone take 6 awake hours (1.5 CU-hours) a day, before any other traffic.
+Measure a day's use after the change; if the hours left are fewer than the days left need, tell the owner before
+it stops, not after.
 
 ## When it has stopped
 
