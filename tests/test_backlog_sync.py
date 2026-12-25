@@ -1537,7 +1537,10 @@ def test_notify_sentry_stops_at_the_first_outage_error(monkeypatch):
     assert len(calls) == 1
 
 
-@pytest.mark.parametrize(("status", "code"), [(403, 1), (401, 1), (503, 0), (201, 0)])
+@pytest.mark.parametrize(
+    ("status", "code"),
+    [(401, 1), (403, 1), (404, 1), (422, 1), (429, 0), (503, 0), (201, 0)],
+)
 def test_a_refused_alert_fails_the_run_and_an_outage_does_not(
     monkeypatch, status, code
 ):

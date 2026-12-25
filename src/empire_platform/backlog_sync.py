@@ -951,9 +951,9 @@ def notify_sentry(
                     }
                 )
             )
-            if status in (401, 403):
-                counts["refused"] += 1
-            if status is None or status in (401, 403) or status >= 500:
+            if status is not None and 400 <= status < 500 and status not in (408, 429):
+                counts["refused"] += 1  # the same answer next run
+            if status is None or status in (401, 403, 404) or status >= 500:
                 # Unreachable, slow or failing, or refused (the token lacks the scope, or
                 # the address skips the API gateway): stop here so an outage never eats the run's time budget.
                 # The dedupe key makes the next run try again.

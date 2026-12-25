@@ -47,7 +47,7 @@ Result: dry run 11 `would_create` → write 11 `created` → re-run 11 `unchange
 | `BACKLOG_SYNC_BOT_REPOS` | repos that run the autopilot (default `bookchaowalit-website/productivity-tracking-web`); add one when Wave 6 adds a repo |
 | `SENTRY_AUTH_TOKEN` | Infisical `/sentry` (reads issues; checked 2026-10-23) |
 | `SENTRY_ORG` | `personal-yu0` |
-| `EMPIRE_NOTIFICATIONS_API` | `https://gateway.bookchaowalit.com/v1/notifications` (literal). Never the service's own `up.railway.app` address: the notifications API answers 403 to a call that skips the gateway. A 401 or 403 fails the run and its heartbeat |
+| `EMPIRE_NOTIFICATIONS_API` | `https://gateway.bookchaowalit.com/v1/notifications` (literal: the gateway prefix `/v1/<system>`; the client adds `/v1/notifications` after it). Never the service's own `up.railway.app` address: the notifications API answers 403 to a call that skips the gateway. A refusal (4xx except 408 and 429) fails the run and its heartbeat |
 | `MONITOR_URL`, `HEARTBEAT_TOKEN` | Infisical `/monitoring` |
 | `SENTRY_DSN` | as the other services |
 
