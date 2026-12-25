@@ -904,6 +904,17 @@ def sentry_alerts(
     return out
 
 
+def already_stored(response: httpx.Response) -> bool:
+    """True for the notifications cell's own 404: the dedupe key is stored, and this token
+    may write but not read it (its AC-05). A wrong address answers 404 in another shape."""
+    if response.status_code != 404:
+        return False
+    try:
+        return response.json() == {"detail": {"error": "not_found"}}
+    except ValueError:
+        return False
+
+
 def notify_sentry(
     env: Mapping[str, str], items: Iterable[Item], today: date | None = None
 ) -> dict[str, int] | None:
@@ -930,6 +941,9 @@ def notify_sentry(
                 timeout=15,
                 follow_redirects=False,  # never forward a token
             )
+            if already_stored(response):
+                counts["existing"] += 1
+                continue
             response.raise_for_status()
             # A repeat returns the stored row (outcome existing): it never uses the limit.
             stored = response.json().get("outcome") if response.content else None

@@ -1564,6 +1564,31 @@ def test_a_refused_alert_fails_the_run_and_an_outage_does_not(
     assert beats == [code == 0]
 
 
+def test_an_alert_stored_earlier_neither_fails_nor_blocks_the_next(monkeypatch):
+    """The token may write but not read: the cell answers 404 not_found for a known key."""
+    replies = [(404, {"detail": {"error": "not_found"}}), (201, {"outcome": "created"})]
+
+    def post(url, **kwargs):
+        status, body = replies.pop(0)
+        return httpx.Response(status, json=body, request=httpx.Request("POST", url))
+
+    monkeypatch.setattr(sync.httpx, "post", post)
+    monkeypatch.setattr(
+        sync, "sentry_alerts", lambda *a: [{"dedupe_key": "a"}, {"dedupe_key": "b"}]
+    )
+    env = {
+        "EMPIRE_NOTIFICATIONS_API": "https://n.example",
+        "BACKLOG_SYNC_TOKEN": "t",
+    }
+    assert sync.notify_sentry(env, []) == {
+        "queued": 1,
+        "existing": 1,
+        "failed": 0,
+        "refused": 0,
+        "deferred": 0,
+    }
+
+
 def test_a_run_without_alerts_configured_stays_green(monkeypatch):
     monkeypatch.setattr(sync, "collect", lambda *a, **k: [recent()])
     monkeypatch.setattr(sync, "apply", lambda *a, **k: None)
