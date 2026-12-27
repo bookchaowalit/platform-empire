@@ -173,7 +173,7 @@ tier ของ pack นี้คือ L0 (product card) จึงยังไ�
 | `sdlc/failure-mode-analysis.md` | partial (ภาพ) | [13-threat-model.md](../docs/diagrams/13-threat-model.md), [14-backup-dr.md](../docs/diagrams/14-backup-dr.md), [21-incident-response.md](../docs/diagrams/21-incident-response.md) |
 | `sdlc/async-integration-contract.md` | partial | outbox/consumer: ADR-0003, [10-sequences.md](../docs/diagrams/10-sequences.md), [11-state-machines.md](../docs/diagrams/11-state-machines.md); cron jobs: `.railway/railway.ts` |
 | `sdlc/frontend-architecture.md` | not_applicable | repo นี้ไม่มี UI (web clients อยู่ใน repo อื่น) |
-| `sdlc/tech-debt-register.md` | not created | รายการที่พบ: `build/lib/` ค้างใน git, graph read API ไม่ deploy, `recurring-gen` ไม่มี heartbeat |
+| `sdlc/tech-debt-register.md` | not created | รายการที่พบ: graph read API ไม่ deploy, `recurring-gen` ไม่มี heartbeat |
 | `operations/system-landscape.md` | central | architecture-docs `docs/architecture/C4-DIAGRAMS.md` **[ต้องยืนยัน]** ว่ามี row ปัจจุบัน |
 | `development-cycle/vendor-dependency-review.md` | not created | vendor หลัก: Neon, Railway, Sentry, Stripe |
 
