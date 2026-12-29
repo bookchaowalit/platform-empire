@@ -346,7 +346,19 @@ def test_owner_lifecycle_with_outbox_and_audit(client, token, world, cluster):
     )
     assert stale.status_code == 412
 
-    done = client.post(f"/v1/tasks/{task['id']}/complete", headers=owner).json()
+    late = client.post(
+        f"/v1/tasks/{task['id']}/complete",
+        headers={**owner, "If-Match": str(task["version"])},
+    )
+    assert late.status_code == 412
+    assert (
+        client.get(f"/v1/tasks/{task['id']}", headers=owner).json()["status"]
+        == "in_progress"
+    )
+    done = client.post(
+        f"/v1/tasks/{task['id']}/complete",
+        headers={**owner, "If-Match": str(updated.json()["version"])},
+    ).json()
     assert done["status"] == "done"
     assert done["completed_at"] is not None
     link = client.post(

@@ -9,7 +9,7 @@ Keys and labels: architecture-docs `docs/lifecycle/OUTCOME-REVIEW-TO-BACKLOG.md`
 | Source | Read | Task key | Fields it owns |
 |---|---|---|---|
 | GitHub | open issues, and issues closed in the last 30 days, labelled `autopilot` or `backlog`, in the owners listed in `BACKLOG_SYNC_GITHUB_OWNERS`, opened by an owner, member, collaborator or `github-actions[bot]` in an autopilot repository listed in `BACKLOG_SYNC_BOT_REPOS` (other authors are skipped: anyone can edit their own title or close it) | `github/<owner>/<repo>#<n>` | title, URL, labels as tags, project, status (open → `todo`, `autopilot:doing` → `in_progress`, `autopilot:blocked` → `blocked`, closed completed → `done`, closed not planned → `cancelled` + archived) |
-| Sentry | unresolved `error`/`fatal` issues in `SENTRY_ORG` seen in the last 14 days | `sentry/<project>/<issue id>` | title (exception type and a cleaned location only, never the message), sent with If-Match, URL, description; a `regressed` issue reopens a done task |
+| Sentry | unresolved `error`/`fatal` issues in `SENTRY_ORG` seen in the last 14 days | `sentry/<project>/<issue id>` | title (exception type and a cleaned location only, never the message), sent with If-Match, URL, description (with for a server error (Python, Node) up to 6 code places of the first event, only of files in the service's image, `file:line in function`, nearest to the failure last, so an agent can start on it without a Sentry key; never the message, variables, source lines or URLs; an existing one changes only when there are places to write); a `regressed` issue reopens a done task |
 | Files | Markdown found by GitHub code search: outcome reviews (`Review ID` + `Decisions and actions`, status `decided`) and incident reviews (`Incident ID/severity`); `templates/` and `status: template` files are skipped | `outcome-review/<OR-id>#<row>`, `incident/<INC-id>#<row>` | title, file URL, type tags, description; incident status from `done…` |
 
 Priority (labels `P0`–`P3` → 1–4; Sentry fatal 2, error 3) and due date are sent only
@@ -47,6 +47,7 @@ Result: dry run 11 `would_create` → write 11 `created` → re-run 11 `unchange
 | `BACKLOG_SYNC_BOT_REPOS` | repos that run the autopilot (default `bookchaowalit-website/productivity-tracking-web`); add one when Wave 6 adds a repo |
 | `SENTRY_AUTH_TOKEN` | Infisical `/sentry` (reads issues; checked 2026-10-23) |
 | `SENTRY_ORG` | `personal-yu0` |
+| `EMPIRE_NOTIFICATIONS_API` | `https://gateway.bookchaowalit.com/v1/notifications` (literal: the gateway prefix `/v1/<system>`; the client adds `/v1/notifications` after it). Never the service's own `up.railway.app` address: the notifications API answers 403 to a call that skips the gateway. A refusal (4xx except 408 and 429) fails the run and its heartbeat |
 | `MONITOR_URL`, `HEARTBEAT_TOKEN` | Infisical `/monitoring` |
 | `SENTRY_DSN` | as the other services |
 

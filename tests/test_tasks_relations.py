@@ -884,11 +884,13 @@ def test_decision_history_keeps_earlier_reviews_and_outlives_the_task(setup, clu
     # last was: renamed and completed after the reviews, not as it was when an event was written.
     renamed = client.patch(
         f"/v1/tasks/{task['id']}",
-        json={"title": "Queue: renamed after the reviews", "status": "done"},
+        json={"title": "Queue: renamed after the reviews"},
         headers=owner,
     )
     assert renamed.status_code == 200, renamed.text
-    task = renamed.json()
+    completed = client.post(f"/v1/tasks/{task['id']}/complete", headers=owner)
+    assert completed.status_code == 200, completed.text
+    task = completed.json()
     before = history()
     deleted = client.delete(f"/v1/tasks/{task['id']}", headers=owner)
     assert deleted.status_code == 204, deleted.text

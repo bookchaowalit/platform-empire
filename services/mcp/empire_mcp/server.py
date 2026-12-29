@@ -15,13 +15,14 @@ import os
 import uuid
 from collections.abc import Callable
 from datetime import date
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 import httpx
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
+MAX_TASK_NUMBER = 2**63 - 1
 URN = r"^empire:[a-z0-9-]+:[a-z0-9-]+:[A-Za-z0-9:._-]+$"
 
 
@@ -32,10 +33,45 @@ class Strict(BaseModel):
 class ListArgs(Strict):
     status: Literal["todo", "in_progress", "done", "blocked", "cancelled"] | None = None
     limit: int = Field(default=50, ge=1, le=200)
+    newest_first: bool = Field(
+        default=False, description="Highest task number first; oldest first otherwise"
+    )
+    cursor: int | None = Field(
+        default=None,
+        ge=0,
+        le=MAX_TASK_NUMBER,
+        description="next_cursor of the page before, with the same other arguments",
+    )
 
 
 class TaskRef(Strict):
     task_id: str = Field(pattern=r"^[0-9a-f-]{36}$")
+
+
+class GetArgs(Strict):
+    # The "exactly one" rule is in the descriptions, not in the published schema: model
+    # providers refuse a tool whose schema has oneOf/anyOf at the top level.
+    task_id: str | None = Field(
+        default=None, pattern=r"^[0-9a-f-]{36}$", description="Task UUID"
+    )
+    number: int | None = Field(
+        default=None,
+        ge=0,
+        le=MAX_TASK_NUMBER,
+        description="Task number, as in #721 (give this or task_id, not both)",
+    )
+
+    @model_validator(mode="after")
+    def one_reference(self) -> GetArgs:
+        if (self.task_id is None) == (self.number is None):
+            raise ValueError("give either task_id or number")
+        return self
+
+
+class GetManyArgs(Strict):
+    numbers: list[Annotated[int, Field(ge=0, le=MAX_TASK_NUMBER)]] = Field(
+        min_length=1, max_length=100, description="Task numbers, as in #721"
+    )
 
 
 class CreateArgs(Strict):
@@ -139,7 +175,8 @@ class StrictMCPServer(MCPServer):
             fields = sorted(
                 {str(error["loc"][0]) for error in exc.errors() if error["loc"]}
             )
-            raise ToolFailed(f"invalid_arguments: {', '.join(fields)}") from exc
+            detail = ", ".join(fields) or "give exactly one of the references"
+            raise ToolFailed(f"invalid_arguments: {detail}") from exc
         return await super().call_tool(name, arguments, context)
 
 
@@ -213,14 +250,49 @@ def build_server(
 
         return register
 
-    @tool("tasks.list", ListArgs, "List tasks in the caller's workspace.")
-    def tasks_list(status: str | None = None, limit: int = 50) -> dict:
-        params = {"limit": limit, **({"status": status} if status else {})}
+    @tool(
+        "tasks.list",
+        ListArgs,
+        "List tasks in the caller's workspace, one page at a time. While next_cursor is not "
+        "null, more tasks follow: call again with it as cursor.",
+    )
+    def tasks_list(
+        status: str | None = None,
+        limit: int = 50,
+        newest_first: bool = False,
+        cursor: int | None = None,
+    ) -> dict:
+        params: dict[str, Any] = {"limit": limit}
+        if status:
+            params["status"] = status
+        if newest_first:
+            params["order"] = "-number"
+        if cursor is not None:
+            params["before" if newest_first else "after"] = cursor
         return call(tasks, "GET", "/v1/tasks", params=params)
 
-    @tool("tasks.get", TaskRef, "Get one task by ID.")
-    def tasks_get(task_id: str) -> dict:
-        return call(tasks, "GET", f"/v1/tasks/{task_id}")
+    @tool(
+        "tasks.get",
+        GetArgs,
+        "Get one task by its number (as in #721) or its UUID (task_id): give exactly one.",
+    )
+    def tasks_get(task_id: str | None = None, number: int | None = None) -> dict:
+        path = f"number/{number}" if task_id is None else task_id
+        return call(tasks, "GET", f"/v1/tasks/{path}")
+
+    @tool(
+        "tasks.get_many",
+        GetManyArgs,
+        "Read up to 100 tasks by number, with what each one waits for (blocked_by), why it is "
+        "blocked and its links. A number the caller cannot see is not_found. execution is "
+        "unknown: task data does not show whether an agent is running it, or on which host.",
+    )
+    def tasks_get_many(numbers: list[int]) -> dict:
+        found = call(tasks, "GET", "/v1/tasks/lookup", params={"numbers": numbers})
+        for item in found["items"]:
+            if item["outcome"] == "found":
+                item["execution"] = {"status": "unknown", "host": None}
+        return found
 
     @tool("tasks.create", CreateArgs, "Create a task.")
     def tasks_create(

@@ -74,6 +74,22 @@ it last was when the task is deleted. A review decided before these events were 
 keeps that identifier. A blocked task keeps no history here; it leaves the queue when its status
 changes.
 
+### Reading tasks by number
+
+All three need only `tasks.task:read` and stay inside the token's workspace.
+
+- `GET /v1/tasks/number/{number}`: one task by its number (`/v1/tasks/{uuid}` is unchanged).
+- `GET /v1/tasks/lookup?numbers=721&numbers=722`: up to 100 numbers. Each one is `found` or
+  `not_found` (a number of another workspace is `not_found` too), with the task, what it waits for
+  (`dependencies`, `blocked_by`), `blocked_reasons` and its links. A dependency of any type blocks
+  until it is done or cancelled, as in the agent queue. At most 50 dependencies (unfinished first)
+  and 50 links a task; `dependencies_truncated` and `links_truncated` say when there are more. It
+  says nothing about a running agent or host, because that is not stored here.
+- `GET /v1/tasks`: `limit` is at most 200. While `next_cursor` is not null, send it as `after`, or
+  as `before` with `order=-number` (newest first).
+
+There is no migration: to roll back, revert the commit or redeploy the version before.
+
 ## Recurring tasks
 
 `empire-recurring [--dry-run] [--until YYYY-MM-DD]` (`src/empire_platform/recurring.py`)
@@ -141,6 +157,7 @@ ledger rows `cash_reconciled`. It runs daily as the `stripe-reconciler` automati
 | `services/graph/` | graph schema (nodes, aliases, edges, relation types, consents, inbox), event consumer, and the read API |
 | `services/mcp/empire_mcp/` | MCP tools `tasks.*`, `catalog.*` (read only) and `graph.*` that call the APIs with the caller's token and reject unknown arguments; `hosted.py` serves them over Streamable HTTP behind Clerk OAuth with a subject allowlist (`docs/runbooks/remote-mcp.md`) |
 | `docs/runbooks/recovery.md`, `tests/test_recovery_rehearsal.py` | isolated PostgreSQL recovery, synthetic dump/restore acceptance and hosted recovery gates |
+| `docs/runbooks/database-hours.md` | the free database is running out of compute hours: find what keeps it awake, bring the use down, what to do when it has stopped |
 | `docs/runbooks/tasks-cutover-and-rollback.md` | historical SQLite cutover/retirement and runtime configuration guidance |
 | `tests/` | isolation, RLS bypass, delegation, authorization conformance and TOCTOU, API, contract, writer parity, graph, MCP and recovery tests |
 

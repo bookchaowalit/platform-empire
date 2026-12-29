@@ -81,14 +81,17 @@ def key_pair(directory: Path = KEY_DIR) -> tuple[str, str]:
     if not private_path.exists():
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-        private_path.write_bytes(
-            key.private_bytes(
-                serialization.Encoding.PEM,
-                serialization.PrivateFormat.PKCS8,
-                serialization.NoEncryption(),
+        # Created as 0600 from the first byte: writing with the default mode and fixing it
+        # afterwards leaves the file readable for a moment (or for good if the fix never runs).
+        fd = os.open(private_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(
+                key.private_bytes(
+                    serialization.Encoding.PEM,
+                    serialization.PrivateFormat.PKCS8,
+                    serialization.NoEncryption(),
+                )
             )
-        )
-        private_path.chmod(0o600)
         public_path.write_bytes(
             key.public_key().public_bytes(
                 serialization.Encoding.PEM,

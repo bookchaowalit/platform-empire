@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import logging
 from collections import Counter
 from datetime import UTC, date, datetime, timedelta
@@ -316,6 +317,105 @@ def test_an_unclean_restart_is_not_a_clean_day():
     }
     findings = evaluate(snap, None, None, None, now)[0]
     assert "1 unclean restarts" in findings[0].detail
+
+
+def idle_day(monkeypatch, error):
+    """The mirror and the times it tried to write in one idle day of ``error``, looking every 5 s."""
+    from platform_api import identity_shadow
+
+    now = [1000.0]
+    monkeypatch.setattr(identity_shadow.time, "monotonic", lambda: now[0])
+    tries = []
+    failing = [error]
+
+    def writer(counts):
+        tries.append(now[0])
+        if failing[0]:
+            raise failing[0]
+
+    mirror = ok_mirror(start=False, record=writer)
+    mirror.count("match")
+    for _ in range(24 * 60 * 12):
+        mirror.flush()
+        now[0] += identity_shadow.FLUSH_SECONDS
+    return mirror, tries, failing, now
+
+
+def test_a_missing_migration_does_not_keep_the_database_awake(monkeypatch):
+    """Looking for the function every 5 s kept the compute running from 2026-12-18 on."""
+    from platform_api.identity_shadow import MISSING_RETRY_SECONDS, MigrationMissing
+
+    mirror, tries, failing, now = idle_day(monkeypatch, MigrationMissing())
+    gaps = [b - a for a, b in itertools.pairwise(tries)]
+    assert gaps[:3] == [5.0, 10.0, 20.0]
+    assert max(gaps) == MISSING_RETRY_SECONDS
+    assert len(tries) < 40  # it was 17,280 a day
+
+    before = len(tries)
+    assert mirror.close() is False  # a clean exit tries at once
+    assert len(tries) == before + 1
+
+    failing[0] = None  # the migration is applied
+    now[0] += MISSING_RETRY_SECONDS
+    assert mirror.flush() is True
+    mirror.count("match")
+    assert mirror.flush() is True  # and every flush writes again
+    assert len(tries) == before + 3
+
+
+@pytest.mark.parametrize("table_missing", [True, False])
+def test_only_a_missing_table_counts_as_a_missing_migration(
+    cluster, clean_counts, table_missing
+):
+    """With the table there, old clean days are still readable: the retry stays quick."""
+    from platform_api.identity_shadow import MigrationMissing
+
+    renames = [
+        (
+            "FUNCTION platform.{}(date, text, bigint)",
+            "add_identity_shadow_counts",
+        )
+    ]
+    if table_missing:
+        renames.append(("TABLE platform.{}", "identity_shadow_daily"))
+    for kind, name in renames:
+        superuser(cluster, f"ALTER {kind.format(name)} RENAME TO {name}_hidden")
+    try:
+        write = record_outcome(lambda: cluster.connect("tasks_api"))
+        expected = (
+            MigrationMissing if table_missing else psycopg.errors.UndefinedFunction
+        )
+        with pytest.raises(expected):
+            write(Counter({(datetime.now(UTC).date(), "match"): 1}))
+    finally:
+        for kind, name in renames:
+            superuser(
+                cluster, f"ALTER {kind.format(name + '_hidden')} RENAME TO {name}"
+            )
+
+
+def test_a_day_that_began_during_the_wait_is_not_clean(monkeypatch):
+    """The migration lands after midnight, before the next try: the new day had a gap too."""
+    from platform_api import identity_shadow
+
+    day = [TODAY]
+    monkeypatch.setattr(identity_shadow, "_today", lambda: day[0])
+    mirror, _, failing, now = idle_day(monkeypatch, identity_shadow.MigrationMissing())
+    day[0] = TODAY + timedelta(days=1)
+    assert mirror.flush() is False  # still waiting
+    written = {}
+    mirror._write = written.update
+    failing[0] = None
+    now[0] += identity_shadow.MISSING_RETRY_SECONDS
+    assert mirror.flush() is True
+    assert written[(TODAY, "write_failed")] >= 1
+    assert written[(TODAY + timedelta(days=1), "write_failed")] == 1
+
+
+def test_any_other_failure_is_retried_at_every_flush(monkeypatch):
+    """The gate relies on a mismatch landing soon after the database is back."""
+    _, tries, _, _ = idle_day(monkeypatch, psycopg.OperationalError("database down"))
+    assert len(tries) == 24 * 60 * 12
 
 
 def test_a_failed_write_is_kept_and_marks_the_day(caplog):

@@ -460,6 +460,16 @@
       ]
     },
     {
+      "id": "claude-task-reader",
+      "readers": [
+        "bookchaowalit/platform-mcp-aggregator:src/tools/tasks.ts"
+      ],
+      "does": "the read tools of the Solo Empire MCP (list_tasks, get_tasks, task_sync_status) for Claude; one read scope and nothing else, by the owner's decision of 2026-12-23",
+      "scopes": [
+        "tasks.task:read"
+      ]
+    },
+    {
       "id": "engagement-reader",
       "readers": [
         "infra/scripts/utils/engagement_review.py",
@@ -956,7 +966,7 @@
       "writers": [
         "bookchaowalit/life-dashboard-web:lib/cells.ts"
       ],
-      "does": "solo-web server side (BFF): reads every cell for the owner pages (finance, content, time, health, diary, offers and opportunities cells read only); completes tasks and logs habit days on the owner's behalf; saves Security Lab quiz results to the learning cell (one challenge per chapter, one assignment per day)",
+      "does": "solo-web server side (BFF): reads every cell for the owner pages (finance, content, time, health, diary, offers and opportunities cells read only); completes tasks, logs habit days and answers the questions of the decision desk (approve only, never writes a decision) on the owner's behalf; saves Security Lab quiz results to the learning cell (one challenge per chapter, one assignment per day)",
       "scopes": [
         "automation.automation-log:read",
         "automation.automation-rule:read",
@@ -971,6 +981,7 @@
         "content.content-series-episode-metric:read",
         "content.content-series-episode:read",
         "content.content:read",
+        "decisions.decision:approve",
         "decisions.decision:read",
         "diary.journal-entry:read",
         "finance-accounts.account:read",

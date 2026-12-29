@@ -108,6 +108,7 @@ class Item:
     first_seen: str | None = (
         None  # Sentry issues: first-seen date (YYYY-MM-DD), for alerts
     )
+    described: bool = True  # False: only for a new task; one that has places keeps them
 
     @property
     def key(self) -> str:
@@ -224,7 +225,104 @@ def github_issues(
 # --- Sentry -------------------------------------------------------------------------
 
 
-def sentry_item(issue: Mapping[str, Any]) -> Item:
+# Code places are taken from server errors only, and only of files that ship in the service's
+# container image: there a path is ours, never a page address or a person's folder. A browser
+# error has neither (and its bundled file names would not help an agent).
+SERVER_PLATFORMS = ("python", "node")
+IMAGE_FILE = re.compile(
+    r"/(?:app|usr|opt)/(?!(?:.*/)?\.{0,2}/)[\w./()\[\]+-]{1,300}\.(?:py|[cm]?[jt]sx?)"
+)
+PLACE_FUNCTION = re.compile(r"[A-Za-z_$<][\w$<>]{0,99}")
+PLACE_FRAMES = 6
+PLACES_HEAD = "Place in the code at the first event"
+EVENT_FAILURES = 3  # after this many in a row no more events are read in this run
+EVENT_SECONDS = (
+    180  # nor after this long: the other sources read within the same deadline
+)
+
+
+def sentry_items(sentry: httpx.Client, org: str) -> Iterator[Item]:
+    """One item per issue. Every issue is read before the first event, and events that fail or
+    take long are given up for this run: the issues matter more than their places."""
+    issues, failed = list(sentry_issues(sentry, org)), 0
+    if issues:  # start from another issue every hour, so none is always given up
+        turn = int(time.time() // 3600) % len(issues)
+        issues = issues[turn:] + issues[:turn]
+    until = time.monotonic() + EVENT_SECONDS
+    for issue in issues:
+        event = None
+        if failed < EVENT_FAILURES and time.monotonic() < until:
+            event = sentry_event(sentry, org, issue)
+            failed = failed + 1 if event is None else 0
+        yield sentry_item(issue, event)
+
+
+def sentry_places(event: Mapping[str, Any]) -> list[str]:
+    """Where a server's code failed, as ``file:line in function``, nearest to the failure last.
+
+    Only the project's own frames when Sentry marks some, else the last ones. Never the
+    exception message, a local variable, a source line or a URL (runbook rule 5). An event of
+    another shape has none: it must not stop the sync of the other issues."""
+    if event.get("platform") not in SERVER_PLATFORMS:
+        return []
+    try:
+        return _places(event)
+    except (AttributeError, TypeError, KeyError):
+        return []
+
+
+def _places(event: Mapping[str, Any]) -> list[str]:
+    values = next(
+        (
+            (entry.get("data") or {}).get("values") or []
+            for entry in event.get("entries") or []
+            if entry.get("type") == "exception"
+        ),
+        [],
+    )
+    for value in reversed(values):  # the exception that was raised last comes last
+        frames = ((value or {}).get("stacktrace") or {}).get("frames") or []
+        own = [f for f in frames if f.get("inApp")] or frames
+        out = []
+        for frame in own:
+            file, line = str(frame.get("filename") or ""), frame.get("lineNo")
+            full = str(frame.get("absPath") or "")
+            if type(line) is not int or not IMAGE_FILE.fullmatch(full):
+                continue
+            if not file or not ("/" + full).endswith("/" + file):
+                continue  # the short name must be the end of the full one
+            function = str(frame.get("function") or "")
+            where = f" in {function}" if PLACE_FUNCTION.fullmatch(function) else ""
+            out.append(f"{file}:{line}{where}")
+        if out:
+            return out[-PLACE_FRAMES:]
+    return []
+
+
+def sentry_event(
+    sentry: httpx.Client, org: str, issue: Mapping[str, Any]
+) -> Mapping[str, Any] | None:
+    """The issue's first event ({} when Sentry holds none any more); None when it could not be read.
+
+    The first one seldom changes from run to run (Sentry drops old events one by one)."""
+    try:
+        response = sentry.get(
+            f"/organizations/{org}/issues/{issue['id']}/events/oldest/"
+        )
+        if response.status_code == 404:
+            return {}
+        response.raise_for_status()
+        event = response.json()
+    except (httpx.HTTPError, ValueError):
+        return None
+    if not isinstance(event, dict) or not isinstance(event.get("entries"), list):
+        return None
+    return event
+
+
+def sentry_item(
+    issue: Mapping[str, Any], event: Mapping[str, Any] | None = None
+) -> Item:
     project = issue["project"]["slug"]
     kind = SAFE_LOCATION.sub("", (issue.get("metadata") or {}).get("type") or "")[:80]
     kind = kind or "error"  # never the title: it holds the message
@@ -243,6 +341,12 @@ def sentry_item(issue: Mapping[str, Any]) -> Item:
         ),
         "priority": 2 if issue["level"] == "fatal" else 3,
     }
+    places = sentry_places(event or {})
+    if places:  # PLACES_HEAD marks a task that has them: it keeps the first ones
+        body["description"] += (
+            f"\n{PLACES_HEAD}, nearest to the failure last (the message is"
+            " left out: it can hold personal data; calls outside the image are too):\n"
+        ) + "\n".join(f"- {p}" for p in places)
     if issue.get("substatus") == "regressed":
         body["status"] = "todo"  # a regression reopens a done task (runbook rule 2)
     return Item(
@@ -250,6 +354,7 @@ def sentry_item(issue: Mapping[str, Any]) -> Item:
         f"{project}/{issue['id']}",
         body,
         first_seen=str(issue["firstSeen"])[:10],
+        described=bool(places),
     )
 
 
@@ -683,8 +788,14 @@ def changes(item: Item, task: Mapping[str, Any]) -> dict[str, Any]:
     """The sync-owned fields that differ from the stored task."""
     out = {}
     for name in SYNC_FIELDS:
-        if name not in item.body:
+        if name not in item.body or (name == "description" and not item.described):
             continue
+        if (
+            name == "description"
+            and item.source == "sentry"
+            and PLACES_HEAD in str(task.get(name) or "")
+        ):
+            continue  # its places are of an earlier event than any Sentry still holds
         want, have = item.body[name], task.get(name)
         if name == "tags":
             want, have = sorted(want), sorted(have or [])
@@ -793,6 +904,17 @@ def sentry_alerts(
     return out
 
 
+def already_stored(response: httpx.Response) -> bool:
+    """True for the notifications cell's own 404: the dedupe key is stored, and this token
+    may write but not read it (its AC-05). A wrong address answers 404 in another shape."""
+    if response.status_code != 404:
+        return False
+    try:
+        return response.json() == {"detail": {"error": "not_found"}}
+    except ValueError:
+        return False
+
+
 def notify_sentry(
     env: Mapping[str, str], items: Iterable[Item], today: date | None = None
 ) -> dict[str, int] | None:
@@ -802,7 +924,7 @@ def notify_sentry(
     token = env.get("BACKLOG_SYNC_TOKEN", "").strip()
     if not api or not token or urllib.parse.urlsplit(api).scheme != "https":
         return None
-    counts = {"queued": 0, "existing": 0, "failed": 0, "deferred": 0}
+    counts = {"queued": 0, "existing": 0, "failed": 0, "refused": 0, "deferred": 0}
     bodies = sentry_alerts(items, today)
     for n, body in enumerate(bodies):
         if counts["queued"] >= NOTIFY_LIMIT:
@@ -819,6 +941,9 @@ def notify_sentry(
                 timeout=15,
                 follow_redirects=False,  # never forward a token
             )
+            if already_stored(response):
+                counts["existing"] += 1
+                continue
             response.raise_for_status()
             # A repeat returns the stored row (outcome existing): it never uses the limit.
             stored = response.json().get("outcome") if response.content else None
@@ -840,9 +965,11 @@ def notify_sentry(
                     }
                 )
             )
-            if status is None or status in (401, 403) or status >= 500:
-                # Unreachable, slow or failing, or the token lacks the scope (before the
-                # rotation): stop here so an outage never eats the run's time budget.
+            if status is not None and 400 <= status < 500 and status not in (408, 429):
+                counts["refused"] += 1  # the same answer next run
+            if status is None or status in (401, 403, 404) or status >= 500:
+                # Unreachable, slow or failing, or refused (the token lacks the scope, or
+                # the address skips the API gateway): stop here so an outage never eats the run's time budget.
                 # The dedupe key makes the next run try again.
                 break
     return counts
@@ -993,7 +1120,10 @@ def collect(
     readers: dict[str, Callable[[], list[Part]]] = {
         "github": lambda: [github_part(g, c) for g, c in groups],
         "sentry": lambda: [
-            (None, lambda: (sentry_item(i) for i in sentry_issues(need(sentry), org)))
+            (
+                None,
+                lambda: sentry_items(need(sentry), org),
+            )
         ],
         "files": lambda: [files_part(g, c) for g, c in groups],
     }
@@ -1257,12 +1387,15 @@ def main(argv: list[str] | None = None, env: Mapping[str, str] | None = None) ->
         if not args.dry_run and (counts := notify_sentry(env, items)):
             print(json.dumps({"event": "backlog.notify", **counts}))
             report.counts["notify_failed"] = counts["failed"]
+            report.counts["notify_refused"] = counts["refused"]
     finally:
         github_clients = list({id(c): c for c in (gh or {}).values()}.values())
         for client in (*github_clients, app_client, sentry, tasks):
             if client is not None:
                 client.close()
-    ok = report.counts["errors"] == 0
+    # A refusal does not heal by itself: the heartbeat must say so, or no Sentry alert
+    # reaches the owner and nobody notices (2026-12-17 to 12-25). An outage does heal.
+    ok = report.counts["errors"] == 0 and not report.counts.get("notify_refused")
     print(
         json.dumps(
             {"event": "backlog.run", "dry_run": args.dry_run, "ok": ok, **report.counts}
@@ -1274,6 +1407,8 @@ def main(argv: list[str] | None = None, env: Mapping[str, str] | None = None) ->
             detail += f" rate_limited={report.counts['rate_limited']}"
         if report.counts.get("notify_failed"):
             detail += f" notify_failed={report.counts['notify_failed']}"
+        if report.counts.get("notify_refused"):
+            detail += " notify_refused"
         heartbeat(env, ok, detail)
     return 0 if ok else 1
 
