@@ -125,4 +125,4 @@ def test_the_issuers_do_not_print_their_key_and_cannot_be_changed(
     for issuer in (exchanger, McpTokenMinter(gkeys[0])):
         assert "BEGIN" not in repr(issuer)
         with pytest.raises(dataclasses.FrozenInstanceError):
-            issuer.issuer = "elsewhere"  # type: ignore[misc]
+            issuer.issuer = "elsewhere"
