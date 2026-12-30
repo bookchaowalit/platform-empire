@@ -69,6 +69,7 @@ DEFAULT_AUDIENCES = (
     "payment-api",  # staged 2026-11-03
     "ai-api",  # platform-ai-gateway-api, 2026-11-04
     "credits-api",  # platform-credits, 2026-11-08
+    "analysis-api",  # platform-analysis-api, 2026-12-30
 )
 # Audiences an automation receives only when the registry names them in its ``extra_audiences``:
 # the CRM instances (sales-crm crm-api, agency and income) treat an allowed automation as the owner,
