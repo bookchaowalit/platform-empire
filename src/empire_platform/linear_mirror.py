@@ -73,9 +73,9 @@ DUPLICATE_ID = re.compile(r"already exist|duplicate|conflict", re.IGNORECASE)
 
 
 def _header(number: int) -> re.Pattern[str]:
-    """The one line of text we write above the marker; the group is the link."""
+    """The one line of text we write above the marker; groups: status, link."""
     return re.compile(
-        rf"Copy of task #{number} in the Tasks API \(status: \w+\)\."
+        rf"Copy of task #{number} in the Tasks API \(status: ([^)]*)\)\."
         r" Change it there: (\S+)"
     )
 
@@ -300,15 +300,18 @@ def intake(
         key = f"linear/{issue['id']}"
         if issue["id"] in have or issue["url"] in have:
             report.add("has_task")
-        elif MARKER.search(issue.get("description") or ""):
-            report.add("mirror_copy")
         elif names & denied:
             report.add("denied")
+        elif MARKER.search(issue.get("description") or ""):
+            # our marker on an issue no task points to, e.g. Linear's "make a copy"
+            report.add("copied_mirror", key=key)
         elif (status := INTAKE_STATUS.get(issue["state"]["type"])) is None:
             report.add("unknown_status", key=key)
         elif not apply:
             report.add("would_create", key=key, title=issue["title"])
         else:
+            if issue["state"]["name"].casefold() == "blocked":  # as state_for reads it
+                status = "blocked"
             body = {
                 "title": sync._title(issue["title"]),
                 "description": issue.get("description"),
@@ -366,16 +369,21 @@ def _description(old: str, task: Mapping[str, Any], link: str, marker: str) -> s
     return f"{kept}\n\n{ours}" if kept else ours
 
 
-def _link_hashes(description: str, number: int) -> set[str]:
-    """What the link of our line says now; Linear may wrap a URL as <url> or [url](url)."""
+def _our_lines(description: str, number: int) -> list[re.Match[str]]:
     header = _header(number)
-    return {
-        _hash(part)
-        for line in description.splitlines()
-        if (found := header.fullmatch(line.strip()))
-        for part in re.split(r"[<>\[\]()]+", found[1])
-        if part
-    }
+    lines = (header.fullmatch(line.strip()) for line in description.splitlines())
+    return [found for found in lines if found]
+
+
+def _same_link(shown: str, written: str) -> bool:
+    """``written`` is the hash of the link we sent. Linear may show it as <url> or
+    [url](url): the whole text is compared first, so no character of the URL is special."""
+    if _hash(shown) == written:
+        return True
+    if wrapped := re.fullmatch(r"<(.+)>", shown):
+        return _hash(wrapped[1]) == written
+    pair = re.fullmatch(r"\[<?(.+?)>?\]\(<?(.+?)>?\)", shown)
+    return pair is not None and {_hash(pair[1]), _hash(pair[2])} == {written}
 
 
 def _team(teams: list[dict[str, Any]], key: str) -> dict[str, Any]:
@@ -473,9 +481,15 @@ def mirror(
                 if adopt:
                     write = {"title": issue["title"], "priority": issue["priority"]}
             else:
-                current = _hash(issue["title"], issue["state"]["id"], issue["priority"])
+                ours = _our_lines(old, number)
+                current = _hash(
+                    issue["title"],
+                    issue["state"]["id"],
+                    issue["priority"],
+                    ours[0][1] if ours else None,  # the status our line says
+                )
                 edited = marker[2] != current
-                link_edited = _link_hashes(old, number) != {marker[3]}
+                link_edited = not (ours and _same_link(ours[0][2], marker[3]))
             same = keep and (issue["title"], issue["priority"]) == (title, priority)
             # an edit is settled once the task itself was changed to say the same
             settled = same and marker is not None and marker[1] != wanted
@@ -487,7 +501,9 @@ def mirror(
                 continue
             keep = keep and (adopt or settled or not edited)
             write["stateId"] = issue["state"]["id"] if keep else state["id"]
-        seen = _hash(write["title"], write["stateId"], write["priority"])
+        seen = _hash(
+            write["title"], write["stateId"], write["priority"], task["status"]
+        )
         line = f"mirror-copy {task['id']} task {wanted} seen {seen} link {_hash(link)}"
         write["description"] = _description(old, task, link, line)
         event = "create" if issue is None else "update"
@@ -554,6 +570,8 @@ def main(
     parts = urllib.parse.urlsplit(url)
     if parts.scheme != "https" and parts.hostname not in ("127.0.0.1", "localhost"):
         return stop(error="EMPIRE_TASKS_API_URL must be https")
+    if len(env.get("LINEAR_MIRROR_TASK_URL", "").split()) > 1:
+        return stop(error="LINEAR_MIRROR_TASK_URL must not hold spaces")
     cap = env.get("LINEAR_ISSUE_CAP", "").strip() or str(DEFAULT_CAP)
     if not cap.isdecimal():
         return stop(error="LINEAR_ISSUE_CAP must be a number")

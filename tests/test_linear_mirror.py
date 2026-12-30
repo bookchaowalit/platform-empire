@@ -487,6 +487,67 @@ def test_intake_never_takes_in_a_mirror_copy(fakes):
     assert tasks.writes == 0
 
 
+def test_intake_names_a_copy_made_in_linear_and_leaves_it(fakes, capsys):
+    linear, tasks = fakes
+    tasks.add()
+    run(linear, tasks, "mirror", "--apply")
+    (issue,) = linear.issues.values()
+    duplicate = linear.add("Fix it", description=issue["description"])
+    capsys.readouterr()
+    assert run(linear, tasks, "intake", "--apply") == 0
+    out = capsys.readouterr().out
+    named = {"event": "linear.copied_mirror", "key": f"linear/{duplicate['id']}"}
+    assert named in [json.loads(line) for line in out.splitlines()]
+    assert tasks.writes == 0
+
+
+def test_intake_takes_a_started_blocked_state_as_blocked(fakes):
+    linear, tasks = fakes
+    linear.states.append(
+        {"id": "s-blocked", "name": "Blocked", "type": "started", "position": 9}
+    )
+    linear.add("Stuck", "s-blocked")
+    assert run(linear, tasks, "intake", "--apply") == 0
+    assert [t["status"] for t in tasks.tasks] == ["blocked"]
+
+
+@pytest.mark.parametrize(
+    "shown", ["{0}", "<{0}>", "[{0}]({0})", "[{0}](<{0}>)"], ids=str
+)
+def test_a_link_with_brackets_is_unchanged_however_linear_wraps_it(
+    fakes, capsys, shown
+):
+    linear, tasks = fakes
+    tasks.add()
+    template = {"LINEAR_MIRROR_TASK_URL": "https://tasks.test/a_(b)/[c]/{number}"}
+    run(linear, tasks, "mirror", "--apply", **template)
+    (issue,) = linear.issues.values()
+    link = "https://tasks.test/a_(b)/[c]/1"
+    issue["description"] = issue["description"].replace(link, shown.format(link))
+    capsys.readouterr()
+    run(linear, tasks, "mirror", "--apply", **template)
+    assert last(capsys)["unchanged"] == 1
+    other = f"[{link}](https://elsewhere.test)"
+    issue["description"] = issue["description"].replace(shown.format(link), other)
+    run(linear, tasks, "mirror", "--apply", **template)
+    assert last(capsys)["drift"] == 1
+
+
+def test_an_edited_status_in_our_line_is_drift(fakes, capsys):
+    linear, tasks = fakes
+    tasks.add(status="blocked")  # no Blocked state: only the text says so
+    run(linear, tasks, "mirror", "--apply")
+    (issue,) = linear.issues.values()
+    text = issue["description"]
+    for said in ("done", "on hold"):
+        issue["description"] = text.replace("status: blocked", f"status: {said}")
+        capsys.readouterr()
+        run(linear, tasks, "mirror", "--apply")
+        assert last(capsys)["drift"] == 1
+        run(linear, tasks, "mirror", "--apply", "--overwrite-drift")
+        assert issue["description"] == text
+
+
 def test_intake_reports_an_unknown_state_type(fakes, capsys):
     linear, tasks = fakes
     linear.states.append({"id": "s-new", "name": "?", "type": "parked", "position": 9})

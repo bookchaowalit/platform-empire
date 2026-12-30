@@ -27,8 +27,10 @@ empire-linear-mirror intake --apply
 
 One task per open issue, `linear/<issue id>`, tagged `source:linear`. A second run creates
 nothing. Denied projects appear only as the count `denied`. Skipped and counted: issues that
-already have a task (`has_task`) and copies made by `mirror` (`mirror_copy`). Intake never
-changes an existing task and never writes to Linear.
+already have a task (`has_task`; a task's own copy is one). `linear.copied_mirror` names an
+issue that carries the `mirror-copy` line but belongs to no task, such as one made with
+Linear's "make a copy": it is not imported; delete it or remove that line. A started state named
+`Blocked` becomes `blocked`. Intake never changes an existing task and never writes to Linear.
 
 Run one intake at a time. The Tasks API has no create-only write for an external identity, so
 each identity is looked up right before it is written; a task made by another run between those
@@ -53,8 +55,8 @@ added above it in Linear stays.
 
 ### Drift
 
-`linear.drift` means the copy was changed in Linear (title, status, priority, link or the last
-line), or its issue was deleted. Nothing is written to that issue and nothing is read back into
+`linear.drift` means the copy was changed in Linear (title, status, priority, our `Copy of
+task` line or the last line), or its issue was deleted. Nothing is written to that issue and nothing is read back into
 the task. Either:
 
 - keep the change: make it on the task, then run `mirror --apply`; or
@@ -69,6 +71,17 @@ its id; remove the tag from its task.
 The issue id of a copy is derived from the task id, and each run looks it up before creating,
 so a create whose answer was lost is found, not sent twice. Intake uses the Tasks API's
 external identity in the same way.
+
+## Known limits
+
+- **Intake window:** between the lookup and the write, another intake, or any writer that
+  attaches the same identity to an existing task, is not seen: that task gets the issue's
+  values. `linear.raced` is said only after the write has happened.
+- **Editing during a run:** text added to a copy between the run's read and its update is lost.
+  Linear has no conditional update (`issueUpdate` takes only the id and the new values), so run
+  the mirror when nobody is editing the copies.
+- **Cap:** only the issues the key can see are counted, so the key must see the whole workspace
+  (every team, private ones too).
 
 ## Undo
 
