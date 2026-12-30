@@ -3,7 +3,7 @@
 module-path = "src/empire_platform/stripe_reconcile.py"
 timeout = 90.0
 excluded-modules = []
-test-command = ".venv/bin/python -B -m pytest -x -q -p no:cacheprovider tests/test_stripe_reconcile.py"
+test-command = ".venv/bin/python -B -m pytest -x -q -p no:cacheprovider tests/test_stripe_reconcile.py tests/test_stripe_money.py"
 
 [cosmic-ray.distributor]
 name = "local"
