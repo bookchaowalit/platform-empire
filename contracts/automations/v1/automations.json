@@ -1089,7 +1089,7 @@
       "writers": [
         "bookchaowalit/realestate-juristic-web:app/demo.py"
       ],
-      "does": "queues a show request from the Suanklang demo site (/contact) as a sales_lead notification for the owner",
+      "does": "queues a show or help request from the Suanklang demo and live sites (/contact) as a sales_lead notification for the owner",
       "scopes": [
         "notifications.notification:read",
         "notifications.notification:write"
