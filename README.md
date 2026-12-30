@@ -130,6 +130,12 @@ owner down-scoped to `issues`, `contents` and `metadata` read (`src/empire_platf
 Host, schedule and setup: [runbook](docs/runbooks/backlog-sync.md)
 and architecture-docs ADR-0006.
 
+## Linear mirror
+
+`empire-linear-mirror intake|mirror [--apply]` (`src/empire_platform/linear_mirror.py`): the Tasks
+API owns every task and Linear only shows a copy. Run by hand, a dry run without `--apply`.
+Setup, drift and undo: [runbook](docs/runbooks/linear-mirror.md).
+
 ## Stripe reconcile
 
 `empire-stripe-reconcile [--dry-run]` (`src/empire_platform/stripe_reconcile.py`) finishes the
