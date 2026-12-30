@@ -1,0 +1,13 @@
+# cosmic-ray: which caller is given which token
+[cosmic-ray]
+module-path = "src/empire_platform/token_exchange.py"
+timeout = 90.0
+excluded-modules = []
+test-command = ".venv/bin/python -B -m pytest -x -q -p no:cacheprovider tests/test_token_exchange.py"
+
+[cosmic-ray.distributor]
+name = "local"
+
+[cosmic-ray.filters.operators-filter]
+# "X | None" in annotations is never run (postponed annotations), so changing it proves nothing.
+exclude-operators = ["core/ReplaceBinaryOperator_BitOr_.*"]

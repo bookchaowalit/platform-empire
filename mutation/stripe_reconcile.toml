@@ -1,0 +1,13 @@
+# cosmic-ray: money: Stripe events into the ledger
+[cosmic-ray]
+module-path = "src/empire_platform/stripe_reconcile.py"
+timeout = 90.0
+excluded-modules = []
+test-command = ".venv/bin/python -B -m pytest -x -q -p no:cacheprovider tests/test_stripe_reconcile.py"
+
+[cosmic-ray.distributor]
+name = "local"
+
+[cosmic-ray.filters.operators-filter]
+# "X | None" in annotations is never run (postponed annotations), so changing it proves nothing.
+exclude-operators = ["core/ReplaceBinaryOperator_BitOr_.*"]

@@ -141,7 +141,7 @@ def recurrence_step(rule: str | None) -> timedelta | None:
         if match:
             try:
                 step = timedelta(days=int(match.group(1)) * days)
-            except OverflowError:
+            except (OverflowError, ValueError):  # ValueError: thousands of digits
                 return None
             return (
                 step if step > timedelta(0) else None
@@ -151,6 +151,13 @@ def recurrence_step(rule: str | None) -> timedelta | None:
 
 def _day(value: Any) -> date | None:
     return date.fromisoformat(str(value)[:10]) if value not in (None, "") else None
+
+
+def _after(day: date, step: timedelta) -> date | None:
+    try:
+        return day + step
+    except OverflowError:  # past the last date there is
+        return None
 
 
 def preview_due_dates(
@@ -163,19 +170,16 @@ def preview_due_dates(
     if existing:
         occurrence, due, completed = existing[-1]
         anchor = _day(due) or _day(completed) or _day(parent.get("due_date"))
-        next_due = anchor + step if anchor else until
+        next_due = _after(anchor, step) if anchor else until
     else:
         occurrence = 0
         parent_due = _day(parent.get("due_date"))
-        next_due = parent_due + step if parent_due else until
+        next_due = _after(parent_due, step) if parent_due else until
     out: list[tuple[int, date]] = []
-    while next_due <= until and len(out) < MAX_PREVIEW:
+    while next_due is not None and next_due <= until and len(out) < MAX_PREVIEW:
         occurrence += 1
         out.append((occurrence, next_due))
-        try:
-            next_due += step
-        except OverflowError:
-            break
+        next_due = _after(next_due, step)
     return out
 
 

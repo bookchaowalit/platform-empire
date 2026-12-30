@@ -39,6 +39,16 @@ Run the optional TaskStore HTTP contract tests with a local `platform-ops-cli` c
 SOLO_OPS_ROOT=/path/to/platform-ops-cli .venv/bin/python -m pytest -q tests/test_task_store_contract.py
 ```
 
+### Deeper tests
+
+Property (Hypothesis, derandomized), fault and upgrade tests run with the other tests
+(`tests/test_properties.py`, `test_faults.py`, `test_upgrade.py`). Two more are run by hand:
+
+```bash
+.venv/bin/python scripts/load_tasks_api.py   # 2 minutes of load on a throwaway database; fails past its limits
+python3 scripts/mutation.py                  # mutation testing of the money and token code
+```
+
 ### Tasks API probes
 
 `GET /health` reports process liveness. `GET /readyz` reports whether the Tasks
