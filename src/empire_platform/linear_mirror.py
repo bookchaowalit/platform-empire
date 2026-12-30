@@ -99,6 +99,10 @@ class DuplicateId(LinearError):
     pass
 
 
+class EntityNotFound(LinearError):
+    pass
+
+
 class Linear:
     """The few GraphQL calls used here. No call deletes or archives anything."""
 
@@ -127,6 +131,11 @@ class Linear:
                 for e in errors
             )
             kind = DuplicateId if DUPLICATE_ID.search(said) else LinearError
+            # the schema names no code for "no such record": only the message says it
+            if errors and all(
+                str(e.get("message")).startswith("Entity not found") for e in errors
+            ):
+                kind = EntityNotFound
             raise kind(f"{response.status_code} {safe}")
         return answer["data"]
 
@@ -164,16 +173,15 @@ class Linear:
         return found
 
     def issue(self, issue_id: str) -> dict[str, Any] | None:
-        """One issue by id, for those the lists leave out (deleted ones). None if not seen."""
+        """One issue by id, for those the lists leave out (deleted ones). None only when
+        Linear says there is no such issue; any other failure is raised."""
         try:
             return self.call(
                 "query IssueById($id: String!) {"
                 f" issue(id: $id) {{ {ISSUE_FIELDS} }} }}",
                 id=issue_id,
             )["issue"]
-        except RateLimited:
-            raise
-        except LinearError:  # creating with the same id cannot make a second issue
+        except EntityNotFound:
             return None
 
     def issue_count(self) -> int:
@@ -357,11 +365,16 @@ def state_for(
 def _description(old: str, task: Mapping[str, Any], link: str, marker: str) -> str:
     """Text people added in Linear stays; only our two lines are replaced."""
     header = _header(task["number"])
-    kept = "\n".join(
+    lines = [
         line
         for line in old.splitlines()
-        if not (header.fullmatch(line.strip()) or MARKER.search(line))
-    ).strip()
+        if not (header.fullmatch(line.strip()) or MARKER.fullmatch(line.strip()))
+    ]
+    while lines and not lines[0].strip():  # blank lines only: indentation is theirs
+        del lines[0]
+    while lines and not lines[-1].strip():
+        del lines[-1]
+    kept = "\n".join(lines)
     ours = (
         f"Copy of task #{task['number']} in the Tasks API (status: {task['status']})."
         f" Change it there: {link}\n\n{marker}"
@@ -384,6 +397,12 @@ def _same_link(shown: str, written: str) -> bool:
         return _hash(wrapped[1]) == written
     pair = re.fullmatch(r"\[<?(.+?)>?\]\(<?(.+?)>?\)", shown)
     return pair is not None and {_hash(pair[1]), _hash(pair[2])} == {written}
+
+
+def _our_marker(description: str) -> re.Match[str] | None:
+    """Our marker on a line of its own; a line with anything added to it is not ours."""
+    lines = (MARKER.fullmatch(line.strip()) for line in description.splitlines())
+    return next((found for found in lines if found), None)
 
 
 def _team(teams: list[dict[str, Any]], key: str) -> dict[str, Any]:
@@ -420,9 +439,19 @@ def mirror(
     if not targets:
         return
     found = linear.issues_by_id([issue_id for issue_id, _ in targets])
-    for issue_id, _ in targets:  # lists leave deleted issues out
-        if issue_id not in found and (unlisted := linear.issue(issue_id)):
-            found[issue_id] = unlisted
+    unread: set[str] = set()
+    for issue_id, task in targets:  # lists leave deleted issues out
+        if issue_id in found:
+            continue
+        try:
+            if unlisted := linear.issue(issue_id):
+                found[issue_id] = unlisted
+        except RateLimited:
+            raise
+        except (httpx.HTTPError, LinearError) as exc:  # unknown: neither gone nor new
+            _failed(report, f"task/{task['number']}", exc)
+            unread.add(issue_id)
+    targets = [(issue_id, task) for issue_id, task in targets if issue_id not in unread]
     teams = linear.teams()
     by_id = {t["id"]: t for t in teams}
     count: int | None = None  # read only when something is to be created
@@ -463,13 +492,14 @@ def mirror(
             count += 1  # also when the answer is lost: the issue may exist
             write["stateId"] = state["id"]
         else:
-            marker = MARKER.search(old)
+            marker = _our_marker(old)
             keep = issue["state"]["id"] in fits
             adopt = link_edited = False
             if marker is None:
                 # an issue that came in through intake and still matches: only mark it
                 adopt = (
                     task.get("external_source") == "linear"
+                    and not MARKER.search(old)  # an edited marker line is an edit
                     and issue["title"] == title
                     and keep
                     and (

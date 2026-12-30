@@ -81,7 +81,11 @@ external identity in the same way.
   Linear has no conditional update (`issueUpdate` takes only the id and the new values), so run
   the mirror when nobody is editing the copies.
 - **Cap:** only the issues the key can see are counted, so the key must see the whole workspace
-  (every team, private ones too).
+  (every team, private ones too). The count is read once per run, so issues people create
+  during the run are not seen: keep a margin under the plan's limit.
+- **Imported tasks:** a task taken in by intake and changed in the Tasks API before it got the
+  tag `mirror:linear` is drift on its first mirror run. Read the dry run, then use
+  `--overwrite-drift`.
 
 ## Undo
 

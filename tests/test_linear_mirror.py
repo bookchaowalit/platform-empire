@@ -71,7 +71,10 @@ class FakeLinear:
         if name == "IssueById":
             issue = self.issues.get(given["id"])
             if issue is None or given["id"] in self.unseen:
-                error = {"extensions": {"code": "INPUT_ERROR"}}
+                error = {
+                    "message": "Entity not found: Issue",
+                    "extensions": {"code": "INPUT_ERROR"},
+                }
                 return httpx.Response(200, json={"errors": [error]})
             return httpx.Response(200, json={"data": {"issue": issue}})
         if name in ("Create", "Update"):
@@ -546,6 +549,62 @@ def test_an_edited_status_in_our_line_is_drift(fakes, capsys):
         assert last(capsys)["drift"] == 1
         run(linear, tasks, "mirror", "--apply", "--overwrite-drift")
         assert issue["description"] == text
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        httpx.Response(503),
+        httpx.Response(200, json={"errors": [{"message": "Internal error"}]}),
+        httpx.ReadTimeout("lost"),
+    ],
+    ids=["503", "other error", "timeout"],
+)
+def test_a_failed_read_of_one_issue_is_an_error_not_drift(fakes, capsys, failure):
+    linear, tasks = fakes
+    tasks.add(external_source="linear", external_id=str(uuid.uuid4()))
+    tasks.add()
+
+    def flaky(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        if body["variables"].get("id") != tasks.tasks[0]["external_id"]:
+            return linear(request)
+        if isinstance(failure, Exception):
+            raise failure
+        return failure
+
+    assert run(flaky, tasks, "mirror", "--apply") == 1
+    summary = last(capsys)
+    assert (summary["error"], summary.get("drift"), summary["created"]) == (1, None, 1)
+
+
+def test_text_added_to_the_marker_line_is_drift(fakes, capsys):
+    linear, tasks = fakes
+    task = tasks.add()
+    run(linear, tasks, "mirror", "--apply")
+    (issue,) = linear.issues.values()
+    issue["description"] += " and a note of mine"
+    text = issue["description"]
+    capsys.readouterr()
+    run(linear, tasks, "mirror", "--apply")
+    assert last(capsys)["drift"] == 1
+    task["title"] = "New title"
+    run(linear, tasks, "mirror", "--apply")
+    assert issue["description"] == text
+    run(linear, tasks, "mirror", "--apply", "--overwrite-drift")
+    assert "and a note of mine" in issue["description"]
+
+
+def test_leading_spaces_of_a_persons_text_stay(fakes):
+    linear, tasks = fakes
+    task = tasks.add()
+    run(linear, tasks, "mirror", "--apply")
+    (issue,) = linear.issues.values()
+    own = "    indented code"
+    issue["description"] = f"{own}\n\n{issue['description']}"
+    task["title"] = "New title"
+    run(linear, tasks, "mirror", "--apply")
+    assert issue["description"].startswith(f"{own}\n\nCopy of task #1 ")
 
 
 def test_intake_reports_an_unknown_state_type(fakes, capsys):
