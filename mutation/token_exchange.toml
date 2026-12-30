@@ -3,7 +3,7 @@
 module-path = "src/empire_platform/token_exchange.py"
 timeout = 90.0
 excluded-modules = []
-test-command = ".venv/bin/python -B -m pytest -x -q -p no:cacheprovider tests/test_token_exchange.py"
+test-command = ".venv/bin/python -B -m pytest -x -q -p no:cacheprovider tests/test_token_exchange.py tests/test_token_claims.py"
 
 [cosmic-ray.distributor]
 name = "local"
