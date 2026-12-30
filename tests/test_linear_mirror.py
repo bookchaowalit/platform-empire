@@ -30,6 +30,7 @@ class FakeLinear:
         self.issues: dict[str, dict[str, Any]] = {}
         self.projects = [{"id": "p-client", "name": "Client X"}]
         self.states = list(STATES)
+        self.other_teams: list[dict[str, Any]] = []  # listed before ours, one a page
         self.unseen: set[str] = set()  # ids even a lookup by id does not return
         self.writes: list[str] = []
         self.lose = 0  # answers lost after a write was applied
@@ -89,7 +90,11 @@ class FakeLinear:
             return httpx.Response(200, json={"data": {key: {"success": True}}})
         if name == "Teams":
             team = {"id": "t1", "key": "SE", "states": {"nodes": self.states}}
-            return httpx.Response(200, json={"data": {"teams": {"nodes": [team]}}})
+            teams = [*self.other_teams, team]
+            start = int(given.get("after") or 0)
+            info = {"hasNextPage": start + 1 < len(teams), "endCursor": str(start + 1)}
+            page = {"nodes": teams[start : start + 1], "pageInfo": info}
+            return httpx.Response(200, json={"data": {"teams": page}})
         issues = list(self.issues.values())
         if name == "OpenIssues":
             closed = given["filter"]["state"]["type"]["nin"]
@@ -605,6 +610,69 @@ def test_leading_spaces_of_a_persons_text_stay(fakes):
     task["title"] = "New title"
     run(linear, tasks, "mirror", "--apply")
     assert issue["description"].startswith(f"{own}\n\nCopy of task #1 ")
+
+
+def test_a_new_link_template_never_accepts_an_edit(fakes, capsys):
+    linear, tasks = fakes
+    tasks.add(status="in_progress")
+    run(linear, tasks, "mirror", "--apply")
+    (issue,) = linear.issues.values()
+    issue["state"] = STATES[3]  # In Review
+    before = dict(issue)
+    capsys.readouterr()
+    new = {"LINEAR_MIRROR_TASK_URL": "https://new.test/{number}"}
+    run(linear, tasks, "mirror", "--apply", **new)
+    assert last(capsys)["drift"] == 1
+    assert issue == before
+
+
+def taken_in(linear: FakeLinear, tasks: FakeTasks, *args: Any, **more: Any):
+    """An issue moved in by intake, its task tagged and mirrored once."""
+    issue = linear.add(*args, **more)
+    run(linear, tasks, "intake", "--apply")
+    (task,) = tasks.tasks
+    task["tags"] = [lm.TAG]
+    run(linear, tasks, "mirror", "--apply")
+    return issue, task
+
+
+def test_overwriting_a_title_keeps_a_state_that_still_fits(fakes):
+    linear, tasks = fakes
+    issue, _ = taken_in(linear, tasks, "Mine", "s-review")
+    issue["title"] = "Renamed"
+    run(linear, tasks, "mirror", "--apply", "--overwrite-drift")
+    assert (issue["title"], issue["state"]["id"]) == ("Mine", "s-review")
+
+
+def test_an_imported_copy_with_no_priority_can_settle(fakes, capsys):
+    linear, tasks = fakes
+    issue, task = taken_in(linear, tasks, "Mine")
+    issue["title"] = task["title"] = "Better"
+    capsys.readouterr()
+    run(linear, tasks, "mirror", "--apply")
+    assert last(capsys)["updated"] == 1
+    run(linear, tasks, "mirror", "--apply")
+    assert last(capsys)["unchanged"] == 1
+
+
+def test_an_imported_title_with_double_spaces_is_not_drift(fakes, capsys):
+    linear, tasks = fakes
+    capsys.readouterr()
+    issue, task = taken_in(linear, tasks, "Mine  too")
+    assert task["title"] == "Mine too"
+    assert "linear.drift" not in capsys.readouterr().out
+    assert linear.writes == ["Update"]
+    run(linear, tasks, "mirror", "--apply")
+    assert last(capsys)["unchanged"] == 1
+    assert issue["title"] == "Mine  too"
+
+
+def test_a_team_on_a_later_page_is_found(fakes):
+    linear, tasks = fakes
+    linear.other_teams = [{"id": "t0", "key": "OPS", "states": {"nodes": STATES}}]
+    tasks.add()
+    assert run(linear, tasks, "mirror", "--apply", LINEAR_TEAM_KEY="SE") == 0
+    assert linear.writes == ["Create"]
 
 
 def test_intake_reports_an_unknown_state_type(fakes, capsys):

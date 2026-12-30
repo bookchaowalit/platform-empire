@@ -64,9 +64,12 @@ CLOSED_TYPES = ["completed", "canceled", "duplicate"]
 # Linear: 0 none, 1 urgent, 2 high, 3 medium, 4 low. Tasks: 1 (highest) to 5.
 TO_LINEAR = {1: 1, 2: 2, 3: 3, 4: 4, 5: 4}
 FROM_LINEAR = {0: 3, 1: 1, 2: 2, 3: 3, 4: 4}
+# The last line of a copy: what each field was when it was last written.
 MARKER = re.compile(
-    r"mirror-copy [0-9a-f-]{36} task ([0-9a-f]{12}) seen ([0-9a-f]{12})"
-    r" link ([0-9a-f]{12})"
+    r"mirror-copy [0-9a-f-]{36}"
+    r" title (?P<title>[0-9a-f]{12}) state (?P<state>[0-9a-f]{12})"
+    r" priority (?P<priority>[0-4]) status (?P<status>[0-9a-f]{12})"
+    r" link (?P<link>[0-9a-f]{12})"
 )
 # Linear's answer when the id of a new issue is taken (a deleted issue still holds its id).
 DUPLICATE_ID = re.compile(r"already exist|duplicate|conflict", re.IGNORECASE)
@@ -201,10 +204,12 @@ class Linear:
         )
 
     def teams(self) -> list[dict[str, Any]]:
-        return self.call(
-            "query Teams { teams(first: 50) { nodes { id key"
-            " states(first: 100) { nodes { id name type position } } } } }"
-        )["teams"]["nodes"]
+        query = (
+            "query Teams($after: String) { teams(first: 50, after: $after) {"
+            " nodes { id key states(first: 100) { nodes { id name type position } } }"
+            f" {PAGE} }} }}"
+        )
+        return list(self.pages("teams", query))
 
     def create(self, fields: Mapping[str, Any]) -> None:
         data = self.call(
@@ -414,6 +419,12 @@ def _team(teams: list[dict[str, Any]], key: str) -> dict[str, Any]:
     return found[0]
 
 
+def _copy_title(text: str) -> str:
+    """A title as a copy shows it: normalised as intake does, and cut to Linear's length."""
+    title = sync._title(text)
+    return title if len(title) <= 255 else title[:254] + "\u2026"
+
+
 def mirror(
     linear: Linear,
     tasks: Tasks,
@@ -477,11 +488,9 @@ def mirror(
             report.add("unknown_status", task=number, status=task["status"])
             continue
         state, fits = shown
-        title = sync._title(task["title"])
-        title = title if len(title) <= 255 else title[:254] + "…"
+        title = _copy_title(task["title"])
         priority = TO_LINEAR.get(task["priority"], 0)
         link = link_template.replace("{number}", str(number))
-        wanted = _hash(title, task["status"], priority, link)
         old = (issue or {}).get("description") or ""
         write: dict[str, Any] = {"title": title, "priority": priority}
         if issue is None:
@@ -493,48 +502,65 @@ def mirror(
             write["stateId"] = state["id"]
         else:
             marker = _our_marker(old)
-            keep = issue["state"]["id"] in fits
-            adopt = link_edited = False
+            fitting = issue["state"]["id"] in fits
+            shown_title = _copy_title(issue["title"])
+            agrees = (
+                issue["priority"] == priority
+                or FROM_LINEAR.get(issue["priority"]) == task["priority"]
+            )
+            changed = False  # the task or the link differs from what was written
             if marker is None:
                 # an issue that came in through intake and still matches: only mark it
                 adopt = (
                     task.get("external_source") == "linear"
                     and not MARKER.search(old)  # an edited marker line is an edit
-                    and issue["title"] == title
-                    and keep
-                    and (
-                        issue["priority"] == priority
-                        or FROM_LINEAR.get(issue["priority"]) == task["priority"]
-                    )
+                    and shown_title == title
+                    and fitting
+                    and agrees
                 )
-                edited = not adopt
+                unsettled = set() if adopt else {"marker"}
                 if adopt:
                     write = {"title": issue["title"], "priority": issue["priority"]}
             else:
                 ours = _our_lines(old, number)
-                current = _hash(
-                    issue["title"],
-                    issue["state"]["id"],
-                    issue["priority"],
-                    ours[0][1] if ours else None,  # the status our line says
+                said = ours[0][1] if ours else None  # the status our line says
+                current = {
+                    "title": _hash(shown_title),
+                    "state": _hash(issue["state"]["id"]),
+                    "priority": str(issue["priority"]),
+                    "status": _hash(said),
+                }
+                edited = {name for name, now in current.items() if now != marker[name]}
+                if not (ours and _same_link(ours[0][2], marker["link"])):
+                    edited.add("link")
+                new_title = _hash(title) != marker["title"]
+                new_priority = (
+                    priority != TO_LINEAR[FROM_LINEAR[int(marker["priority"])]]
                 )
-                edited = marker[2] != current
-                link_edited = not (ours and _same_link(ours[0][2], marker[3]))
-            same = keep and (issue["title"], issue["priority"]) == (title, priority)
-            # an edit is settled once the task itself was changed to say the same
-            settled = same and marker is not None and marker[1] != wanted
-            if (link_edited or (edited and not settled)) and not overwrite_drift:
+                new_status = _hash(task["status"]) != marker["status"]
+                changed = new_title or new_priority or new_status
+                changed = changed or _hash(link) != marker["link"]
+                # an edit is settled once the same thing was changed on the task too
+                settled = {
+                    "title": new_title and shown_title == title,
+                    "priority": new_priority and agrees,
+                    "state": new_status and fitting,
+                    "status": new_status and said == task["status"],
+                }
+                unsettled = {name for name in edited if not settled.get(name)}
+            if unsettled and not overwrite_drift:
                 report.add("drift", task=number, issue=issue["identifier"])
                 continue
-            if marker and not (edited or link_edited) and marker[1] == wanted and keep:
+            if marker and fitting and not (edited or changed):
                 report.add("unchanged")
                 continue
-            keep = keep and (adopt or settled or not edited)
+            keep = fitting and "state" not in unsettled
             write["stateId"] = issue["state"]["id"] if keep else state["id"]
-        seen = _hash(
-            write["title"], write["stateId"], write["priority"], task["status"]
+        line = (
+            f"mirror-copy {task['id']} title {_hash(_copy_title(write['title']))}"
+            f" state {_hash(write['stateId'])} priority {write['priority']}"
+            f" status {_hash(task['status'])} link {_hash(link)}"
         )
-        line = f"mirror-copy {task['id']} task {wanted} seen {seen} link {_hash(link)}"
         write["description"] = _description(old, task, link, line)
         event = "create" if issue is None else "update"
         if not apply:
