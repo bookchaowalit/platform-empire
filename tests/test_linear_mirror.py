@@ -30,6 +30,7 @@ class FakeLinear:
         self.issues: dict[str, dict[str, Any]] = {}
         self.projects = [{"id": "p-client", "name": "Client X"}]
         self.states = list(STATES)
+        self.unseen: set[str] = set()  # ids even a lookup by id does not return
         self.writes: list[str] = []
         self.lose = 0  # answers lost after a write was applied
         self.limit_after: int | None = None  # writes accepted before the rate limit
@@ -64,6 +65,15 @@ class FakeLinear:
         query, given = body["query"], body["variables"]
         assert not re.search(r"delete|archive\(", query, re.IGNORECASE)
         name = query.split()[1].split("(")[0]
+        if name == "Create" and given["input"]["id"] in self.issues:
+            error = {"message": "Entity already exists", "extensions": {}}
+            return httpx.Response(200, json={"errors": [error]})
+        if name == "IssueById":
+            issue = self.issues.get(given["id"])
+            if issue is None or given["id"] in self.unseen:
+                error = {"extensions": {"code": "INPUT_ERROR"}}
+                return httpx.Response(200, json={"errors": [error]})
+            return httpx.Response(200, json={"data": {"issue": issue}})
         if name in ("Create", "Update"):
             if self.limit_after is not None and len(self.writes) >= self.limit_after:
                 error = {"extensions": {"code": "RATELIMITED"}}
@@ -82,7 +92,8 @@ class FakeLinear:
             closed = given["filter"]["state"]["type"]["nin"]
             issues = [i for i in issues if i["state"]["type"] not in closed]
         if name == "IssuesById":
-            issues = [i for i in issues if i["id"] in given["filter"]["id"]["in"]]
+            wanted = given["filter"]["id"]["in"]
+            issues = [i for i in issues if i["id"] in wanted and not i["trashed"]]
         nodes = self.projects if name == "Projects" else issues
         page = {"nodes": nodes, "pageInfo": {"hasNextPage": False, "endCursor": None}}
         key = "projects" if name == "Projects" else "issues"
@@ -92,7 +103,6 @@ class FakeLinear:
         fields = dict(given["input"])
         if name == "Create":
             issue_id = fields.pop("id")
-            assert issue_id not in self.issues
             assert uuid.UUID(issue_id).version == 4
             fields.pop("teamId")
             self.issues[issue_id] = self.issue(issue_id, fields)
@@ -108,6 +118,7 @@ class FakeTasks:
         self.tasks: list[dict[str, Any]] = []
         self.writes = 0
         self.lose = 0
+        self.after_list: list[dict[str, Any]] = []  # made by another run
 
     def add(self, title: str = "Fix it", **more: Any) -> dict[str, Any]:
         task = {
@@ -127,11 +138,21 @@ class FakeTasks:
         return task
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and "/external/" in request.url.path:
+            external_id = request.url.path.rsplit("/", 1)[1]
+            for task in self.tasks:
+                if task["external_id"] == external_id:
+                    return httpx.Response(200, json=task)
+            return httpx.Response(404)
         if request.method == "GET":
             after = int(request.url.params["after"])
             rest = [t for t in self.tasks if t["number"] > after]
             cursor = rest[1]["number"] if len(rest) > 2 else None  # two per page
-            return httpx.Response(200, json={"items": rest[:2], "next_cursor": cursor})
+            answer = {"items": rest[:2], "next_cursor": cursor}
+            if cursor is None:
+                while self.after_list:
+                    self.add(**self.after_list.pop())
+            return httpx.Response(200, json=answer)
         assert request.method == "PUT"
         external_id = request.url.path.rsplit("/", 1)[1]
         body = json.loads(request.content)
@@ -352,6 +373,72 @@ def test_an_archived_task_gets_no_new_copy(fakes):
     assert linear.issues == {}
 
 
+def test_a_deleted_copy_left_out_of_lists_is_drift_not_a_new_create(fakes, capsys):
+    linear, tasks = fakes
+    tasks.add()
+    run(linear, tasks, "mirror", "--apply")
+    (issue,) = linear.issues.values()
+    issue["trashed"] = True
+    for hidden in (False, True):  # then not even a lookup by id returns it
+        linear.unseen = {issue["id"]} if hidden else set()
+        capsys.readouterr()
+        assert run(linear, tasks, "mirror", "--apply") == 0
+        assert last(capsys)["drift"] == 1
+    assert linear.writes == ["Create"]
+
+
+def test_an_edited_link_is_drift_even_when_the_task_changed_too(fakes, capsys):
+    linear, tasks = fakes
+    task = tasks.add()
+    run(linear, tasks, "mirror", "--apply")
+    (issue,) = linear.issues.values()
+    text = issue["description"].replace("/v1/tasks/number/1", "/elsewhere")
+    issue["description"] = text
+    task["title"] = "New title"
+    capsys.readouterr()
+    run(linear, tasks, "mirror", "--apply")
+    assert last(capsys)["drift"] == 1
+    assert issue["description"] == text
+
+
+def test_any_state_that_shows_the_status_settles_an_edit(fakes, capsys):
+    linear, tasks = fakes
+    task = tasks.add()
+    run(linear, tasks, "mirror", "--apply")
+    (issue,) = linear.issues.values()
+    issue["state"] = STATES[3]  # In Review
+    task["status"] = "in_progress"
+    capsys.readouterr()
+    run(linear, tasks, "mirror", "--apply")
+    assert last(capsys)["updated"] == 1
+    assert issue["state"]["id"] == "s-review"
+
+
+def test_a_blocked_copy_moves_when_the_team_gets_a_blocked_state(fakes):
+    linear, tasks = fakes
+    tasks.add(status="blocked")
+    run(linear, tasks, "mirror", "--apply")
+    (issue,) = linear.issues.values()
+    linear.states.append(
+        {"id": "s-blocked", "name": "Blocked", "type": "started", "position": 9}
+    )
+    run(linear, tasks, "mirror", "--apply")
+    assert issue["state"]["id"] == "s-blocked"
+
+
+def test_a_persons_own_copy_of_task_line_stays(fakes):
+    linear, tasks = fakes
+    task = tasks.add()
+    run(linear, tasks, "mirror", "--apply")
+    (issue,) = linear.issues.values()
+    own = "Copy of task #1 is pinned on my wall"
+    issue["description"] = f"{own}\n\n{issue['description']}"
+    task["title"] = "New title"
+    run(linear, tasks, "mirror", "--apply")
+    assert issue["description"].startswith(f"{own}\n\nCopy of task #1 in ")
+    assert issue["description"].count("Copy of task #1 in ") == 1
+
+
 # --- intake -----------------------------------------------------------------------------
 
 
@@ -377,6 +464,18 @@ def test_intake_moves_each_open_issue_once_and_only_counts_denied_ones(fakes, ca
         ["source:linear"],
     )
     assert linear.writes == []
+
+
+def test_intake_never_writes_over_a_task_another_run_just_made(fakes, capsys):
+    linear, tasks = fakes
+    issue = linear.add("Mine")
+    tasks.after_list = [
+        {"title": "Edited", "external_source": "linear", "external_id": issue["id"]}
+    ]
+    assert run(linear, tasks, "intake", "--apply") == 0
+    assert last(capsys)["has_task"] == 1
+    assert tasks.writes == 0
+    assert [t["title"] for t in tasks.tasks] == ["Edited"]
 
 
 def test_intake_never_takes_in_a_mirror_copy(fakes):

@@ -30,6 +30,11 @@ nothing. Denied projects appear only as the count `denied`. Skipped and counted:
 already have a task (`has_task`) and copies made by `mirror` (`mirror_copy`). Intake never
 changes an existing task and never writes to Linear.
 
+Run one intake at a time. The Tasks API has no create-only write for an external identity, so
+each identity is looked up right before it is written; a task made by another run between those
+two calls would be overwritten with the issue's values. That run reports it as `linear.raced`:
+check that task.
+
 ## Mirror: show tagged tasks in Linear
 
 Add the tag `mirror:linear` to a task, then:
@@ -56,7 +61,8 @@ the task. Either:
 - drop it: `mirror --apply --overwrite-drift` puts the task's values back on **every** drifted
   copy, so read the dry run first (`mirror --overwrite-drift`).
 
-A deleted issue stays reported; remove the tag from its task.
+A deleted issue stays reported (`issue_deleted`) and is not made again while Linear still holds
+its id; remove the tag from its task.
 
 ### A lost answer
 

@@ -66,8 +66,19 @@ TO_LINEAR = {1: 1, 2: 2, 3: 3, 4: 4, 5: 4}
 FROM_LINEAR = {0: 3, 1: 1, 2: 2, 3: 3, 4: 4}
 MARKER = re.compile(
     r"mirror-copy [0-9a-f-]{36} task ([0-9a-f]{12}) seen ([0-9a-f]{12})"
+    r" link ([0-9a-f]{12})"
 )
-HEADER = "Copy of task #"
+# Linear's answer when the id of a new issue is taken (a deleted issue still holds its id).
+DUPLICATE_ID = re.compile(r"already exist|duplicate|conflict", re.IGNORECASE)
+
+
+def _header(number: int) -> re.Pattern[str]:
+    """The one line of text we write above the marker; the group is the link."""
+    return re.compile(
+        rf"Copy of task #{number} in the Tasks API \(status: \w+\)\."
+        r" Change it there: (\S+)"
+    )
+
 
 ISSUE_FIELDS = (
     "id identifier title description priority url trashed"
@@ -81,6 +92,10 @@ class LinearError(Exception):
 
 
 class RateLimited(LinearError):
+    pass
+
+
+class DuplicateId(LinearError):
     pass
 
 
@@ -105,7 +120,14 @@ class Linear:
         if errors or response.status_code != 200 or "data" not in answer:
             code = codes[0] if codes else ""
             safe = code if re.fullmatch(r"[A-Z_]{1,40}", code) else "unknown"
-            raise LinearError(f"{response.status_code} {safe}")
+            # the message is only matched, never kept or printed
+            said = " ".join(
+                f"{e.get('message')}"
+                f" {(e.get('extensions') or {}).get('userPresentableMessage')}"
+                for e in errors
+            )
+            kind = DuplicateId if DUPLICATE_ID.search(said) else LinearError
+            raise kind(f"{response.status_code} {safe}")
         return answer["data"]
 
     def pages(
@@ -140,6 +162,19 @@ class Linear:
             ):
                 found[issue["id"]] = issue
         return found
+
+    def issue(self, issue_id: str) -> dict[str, Any] | None:
+        """One issue by id, for those the lists leave out (deleted ones). None if not seen."""
+        try:
+            return self.call(
+                "query IssueById($id: String!) {"
+                f" issue(id: $id) {{ {ISSUE_FIELDS} }} }}",
+                id=issue_id,
+            )["issue"]
+        except RateLimited:
+            raise
+        except LinearError:  # creating with the same id cannot make a second issue
+            return None
 
     def issue_count(self) -> int:
         """Issues that count against the plan: archived ones are not listed."""
@@ -283,12 +318,19 @@ def intake(
                 "external_url": issue["url"],
                 "tags": ["source:linear"],
             }
+            item = sync.Item("linear", issue["id"], body)
             try:
-                task = tasks.put(sync.Item("linear", issue["id"], body), body)["task"]
+                # the API has no create-only write: look again, another run may be quicker
+                if tasks.get(item) is not None:
+                    report.add("has_task")
+                    continue
+                result = tasks.put(item, body)
             except httpx.HTTPError as exc:
                 _failed(report, key, exc)
             else:
-                report.add("created", key=key, task=task.get("number"))
+                # not "created": the other run got in between the look and the write
+                event = "created" if result["outcome"] == "created" else "raced"
+                report.add(event, key=key, task=result["task"].get("number"))
 
 
 # --- mirror ----------------------------------------------------------------------------
@@ -311,16 +353,29 @@ def state_for(
 
 def _description(old: str, task: Mapping[str, Any], link: str, marker: str) -> str:
     """Text people added in Linear stays; only our two lines are replaced."""
+    header = _header(task["number"])
     kept = "\n".join(
         line
         for line in old.splitlines()
-        if not (line.startswith(HEADER) or MARKER.search(line))
+        if not (header.fullmatch(line.strip()) or MARKER.search(line))
     ).strip()
     ours = (
-        f"{HEADER}{task['number']} in the Tasks API (status: {task['status']})."
+        f"Copy of task #{task['number']} in the Tasks API (status: {task['status']})."
         f" Change it there: {link}\n\n{marker}"
     )
     return f"{kept}\n\n{ours}" if kept else ours
+
+
+def _link_hashes(description: str, number: int) -> set[str]:
+    """What the link of our line says now; Linear may wrap a URL as <url> or [url](url)."""
+    header = _header(number)
+    return {
+        _hash(part)
+        for line in description.splitlines()
+        if (found := header.fullmatch(line.strip()))
+        for part in re.split(r"[<>\[\]()]+", found[1])
+        if part
+    }
 
 
 def _team(teams: list[dict[str, Any]], key: str) -> dict[str, Any]:
@@ -357,6 +412,9 @@ def mirror(
     if not targets:
         return
     found = linear.issues_by_id([issue_id for issue_id, _ in targets])
+    for issue_id, _ in targets:  # lists leave deleted issues out
+        if issue_id not in found and (unlisted := linear.issue(issue_id)):
+            found[issue_id] = unlisted
     teams = linear.teams()
     by_id = {t["id"]: t for t in teams}
     count: int | None = None  # read only when something is to be created
@@ -399,7 +457,7 @@ def mirror(
         else:
             marker = MARKER.search(old)
             keep = issue["state"]["id"] in fits
-            adopt = False
+            adopt = link_edited = False
             if marker is None:
                 # an issue that came in through intake and still matches: only mark it
                 adopt = (
@@ -416,26 +474,21 @@ def mirror(
                     write = {"title": issue["title"], "priority": issue["priority"]}
             else:
                 current = _hash(issue["title"], issue["state"]["id"], issue["priority"])
-                edited = marker[2] != current or (
-                    marker[1] == wanted and link not in old
-                )
-            same = (issue["title"], issue["state"]["id"], issue["priority"]) == (
-                title,
-                state["id"],
-                priority,
-            )
+                edited = marker[2] != current
+                link_edited = _link_hashes(old, number) != {marker[3]}
+            same = keep and (issue["title"], issue["priority"]) == (title, priority)
             # an edit is settled once the task itself was changed to say the same
             settled = same and marker is not None and marker[1] != wanted
-            if edited and not settled and not overwrite_drift:
+            if (link_edited or (edited and not settled)) and not overwrite_drift:
                 report.add("drift", task=number, issue=issue["identifier"])
                 continue
-            if marker is not None and not edited and marker[1] == wanted:
+            if marker and not (edited or link_edited) and marker[1] == wanted and keep:
                 report.add("unchanged")
                 continue
-            keep = keep and (adopt or not edited)
+            keep = keep and (adopt or settled or not edited)
             write["stateId"] = issue["state"]["id"] if keep else state["id"]
         seen = _hash(write["title"], write["stateId"], write["priority"])
-        line = f"mirror-copy {task['id']} task {wanted} seen {seen}"
+        line = f"mirror-copy {task['id']} task {wanted} seen {seen} link {_hash(link)}"
         write["description"] = _description(old, task, link, line)
         event = "create" if issue is None else "update"
         if not apply:
@@ -448,6 +501,8 @@ def mirror(
                 linear.update(issue_id, write)
         except RateLimited:
             raise
+        except DuplicateId:  # the copy was deleted and no query shows it
+            report.add("drift", task=number, what="issue_deleted")
         except (httpx.HTTPError, LinearError) as exc:  # the next run looks first
             _failed(report, f"task/{number}", exc)
         else:
