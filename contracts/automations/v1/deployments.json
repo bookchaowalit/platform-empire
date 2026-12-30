@@ -38,6 +38,7 @@
     {"automation": "catalog-export", "provider": "railway", "checkout": "data-lake-pipelines", "project": "data-schedules", "service": "registry-export", "variable": "CATALOG_EXPORT_TOKEN"},
     {"automation": "owner-mcp", "provider": "cloudflare", "worker": "solo-empire-mcp-remote", "variable": "AGENCY_CRM_TOKEN"},
     {"automation": "owner-mcp", "provider": "cloudflare", "worker": "solo-empire-mcp-remote", "variable": "INCOME_CRM_TOKEN"},
-    {"automation": "suanklang-leads", "provider": "railway", "checkout": "realestate-juristic-web", "project": "suanklang-demo", "service": "web", "variable": "SUANKLANG_NOTIFY_TOKEN"}
+    {"automation": "suanklang-leads", "provider": "railway", "checkout": "realestate-juristic-web", "project": "suanklang-demo", "service": "web", "variable": "SUANKLANG_NOTIFY_TOKEN"},
+    {"automation": "suanklang-leads", "provider": "railway", "checkout": "realestate-juristic-web", "project": "suanklang-prod", "service": "web", "variable": "SUANKLANG_NOTIFY_TOKEN"}
   ]
 }
