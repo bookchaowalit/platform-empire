@@ -11,6 +11,11 @@ workspace with ``SET LOCAL``. Writes follow one pattern:
 
 Resources outside the caller's workspace or permissions answer 404, the
 same as resources that do not exist.
+
+A write answered 503 ``unavailable`` may or may not have been saved: the
+connection can be lost after the database committed. Send a create again with
+the same ``Idempotency-Key`` (it answers 200 with the task if it was saved);
+without a key, read before sending it again.
 """
 
 # No `from __future__ import annotations`: FastAPI resolves the dependency
@@ -52,6 +57,10 @@ from tasks_api.auth import (
 )
 from tasks_api.catalog import register_catalog
 
+UNSURE_WRITE = (
+    "The change may or may not have been saved. Send it again with the same "
+    "Idempotency-Key; where there is no key, read it before sending it again."
+)
 Status = Literal["todo", "in_progress", "done", "blocked", "cancelled"]
 Relation = Literal["supports-goal", "belongs-to", "related-to", "depends-on", "part-of"]
 TargetType = Literal["goal", "project", "context", "skill", "task"]
@@ -626,10 +635,13 @@ def create_app(
 
     @app.exception_handler(psycopg.OperationalError)
     def unavailable(request: HttpRequest, exc: psycopg.OperationalError):
-        # A lost connection, a full disk, a cancelled statement: nothing was committed
-        # that the caller was told about, so they try again.
-        capture(exc)
-        return JSONResponse({"detail": {"error": "unavailable"}}, status_code=503)
+        # A lost connection, a full disk, a cancelled statement. A connection lost at COMMIT
+        # looks like any other, so a write is never reported as not saved.
+        capture(exc, wait=False)  # no request thread waits for the report
+        detail = {"error": "unavailable"}
+        if request.method not in ("GET", "HEAD"):
+            detail["message"] = UNSURE_WRITE
+        return JSONResponse({"detail": detail}, status_code=503)
 
     @app.exception_handler(psycopg.DataError)
     def invalid_value(request: HttpRequest, exc: psycopg.DataError):

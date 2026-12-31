@@ -66,8 +66,16 @@ class Caller(HttpUser):
             return
         task_id = self.mine.pop(random.randrange(len(self.mine)))
         done = self.client.post(f"/v1/tasks/{task_id}/complete", name="write complete")
-        if done.status_code == 200:
-            told["completed"] += 1
+        if done.status_code != 200:
+            return
+        told["completed"] += 1
+        with self.client.get(
+            f"/v1/tasks/{task_id}", name="read completed", catch_response=True
+        ) as read:
+            if read.status_code != 200 or read.json()["status"] != "done":
+                read.failure(
+                    f"completed task reads back {read.status_code} {read.text}"
+                )
 
 
 @events.quitting.add_listener
