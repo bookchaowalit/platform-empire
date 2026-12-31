@@ -7,7 +7,9 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 
+import psycopg
 import pytest
+import sentry_sdk
 from fastapi.testclient import TestClient
 from graph_world import ISSUER, bearer, gkeys, gtoken, gworld  # noqa: F401  (fixtures)
 from tasks_api.app import create_app
@@ -127,3 +129,55 @@ def test_a_database_that_refuses_the_value_answers_invalid_not_a_crash(
         assert refused.json()["detail"]["error"] == "invalid_value"
     read = client.get(f"/v1/tasks/{task['id']}", headers=headers).json()
     assert (read["title"], read["version"]) == ("kept", 1)
+
+
+def test_a_write_lost_at_commit_says_it_may_stand_and_the_key_finds_it(
+    cluster, gkeys, gworld, gtoken
+):
+    lose = [True]
+
+    def connect():
+        conn = cluster.connect("tasks_api")
+        execute, commit = conn.execute, conn.commit
+        writing: list[bool] = []
+
+        def watched(query, *args, **kwargs):
+            if "finish_execution" in str(query):
+                writing.append(True)
+            return execute(query, *args, **kwargs)
+
+        def lost_reply():
+            commit()
+            if writing and lose:
+                lose.pop()
+                raise psycopg.OperationalError("connection lost at commit")
+
+        conn.execute, conn.commit = watched, lost_reply
+        return conn
+
+    app = create_app(connect, TokenVerifier(gkeys[1], ISSUER))
+    title, key = f"lost {uuid.uuid4()}", f"lost-{uuid.uuid4()}"
+    headers = {**bearer(gtoken(gworld.owner, gworld.ws)), "Idempotency-Key": key}
+    with TestClient(app, raise_server_exceptions=False) as tasks:
+        failed = tasks.post("/v1/tasks", json={"title": title}, headers=headers)
+        assert failed.status_code == 503, failed.text
+        assert "may or may not have been saved" in failed.json()["detail"]["message"]
+        assert "Idempotency-Key" in failed.json()["detail"]["message"]
+        assert count(cluster, "tasks.tasks", "title", title) == 1
+        again = tasks.post("/v1/tasks", json={"title": title}, headers=headers)
+    assert again.status_code == 200, again.text
+    assert count(cluster, "tasks.tasks", "title", title) == 1
+
+
+def test_a_database_error_does_not_wait_for_the_error_report(
+    client, cluster, gworld, gtoken, monkeypatch
+):
+    reported, waited = [], []
+    monkeypatch.setenv("SENTRY_DSN", "https://key@sentry.invalid/1")
+    monkeypatch.setattr(sentry_sdk, "capture_exception", reported.append)
+    monkeypatch.setattr(sentry_sdk, "flush", lambda *a, **k: waited.append(a))
+    headers = bearer(gtoken(gworld.owner, gworld.ws))
+    with fault(cluster, FAULTS["the disk is full"]):
+        failed = client.post("/v1/tasks", json={"title": "x"}, headers=headers)
+    assert failed.status_code == 503
+    assert (len(reported), waited) == (1, [])

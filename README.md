@@ -49,6 +49,13 @@ Property (Hypothesis, derandomized), fault and upgrade tests run with the other 
 python3 scripts/mutation.py                  # mutation testing of the money and token code
 ```
 
+### When the Tasks API answers 503
+
+`{"detail": {"error": "unavailable"}}` means the database could not be reached or refused. On a
+write the change **may or may not have been saved**, because a connection can be lost after the
+commit; the answer says so. Send a create again with the same `Idempotency-Key`: it returns the
+task that was saved (200) or makes it once (201). Without a key, read before sending again.
+
 ### Tasks API probes
 
 `GET /health` reports process liveness. `GET /readyz` reports whether the Tasks

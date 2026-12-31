@@ -3223,7 +3223,7 @@
     }
   },
   "info": {
-    "description": "Tasks cell API (contract tasks.v1).\n\nEvery request runs as the ``tasks_api`` database role, bound to the token's\nworkspace with ``SET LOCAL``. Writes follow one pattern:\n\n1. a recorded, unlocked authorization check in its own transaction, so\n   denials are audited even though nothing else happens;\n2. one transaction that opens an execution, re-checks authorization with\n   locks (``enforce``), changes the data, writes the outbox event and the\n   audit event, and closes the execution.\n\nResources outside the caller's workspace or permissions answer 404, the\nsame as resources that do not exist.\n",
+    "description": "Tasks cell API (contract tasks.v1).\n\nEvery request runs as the ``tasks_api`` database role, bound to the token's\nworkspace with ``SET LOCAL``. Writes follow one pattern:\n\n1. a recorded, unlocked authorization check in its own transaction, so\n   denials are audited even though nothing else happens;\n2. one transaction that opens an execution, re-checks authorization with\n   locks (``enforce``), changes the data, writes the outbox event and the\n   audit event, and closes the execution.\n\nResources outside the caller's workspace or permissions answer 404, the\nsame as resources that do not exist.\n\nA write answered 503 ``unavailable`` may or may not have been saved: the\nconnection can be lost after the database committed. Send a create again with\nthe same ``Idempotency-Key`` (it answers 200 with the task if it was saved);\nwithout a key, read before sending it again.\n",
     "title": "Tasks API",
     "version": "1.0.0"
   },
