@@ -79,6 +79,28 @@ def test_the_daily_job_reads_any_stored_rule_without_crashing(rule, due, until):
         assert day <= until
 
 
+@pytest.mark.parametrize("earlier", [0, 1])
+@pytest.mark.parametrize(
+    ("rule", "generated"),
+    [("weekly", True), ("every 999999999 days", False), ("every 3000000 days", False)],
+)
+def test_an_undated_task_is_generated_only_when_its_interval_can_repeat(
+    rule, generated, earlier
+):
+    until = date(2026, 12, 31)
+    parent = {"recurrence_rule": rule, "due_date": None}
+    undated = {"recurrence_occurrence": 1, "due_date": None, "completed_at": None}
+    step = recurrence_step(rule)
+    assert step is not None
+    assert next_occurrence(parent, [undated] * earlier, step, until) == (
+        earlier,
+        until if generated else None,
+    )
+    assert recurring.preview_due_dates(parent, [(1, None, None)] * earlier, until) == (
+        [(earlier + 1, until)] if generated else []
+    )
+
+
 # ── the API: any body, and what is read back ─────────────────────────────
 
 

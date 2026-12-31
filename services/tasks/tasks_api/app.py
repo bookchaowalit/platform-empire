@@ -589,6 +589,9 @@ def next_occurrence(
     parent: dict[str, Any], existing: list[dict[str, Any]], step: timedelta, until: date
 ) -> tuple[int, date | None]:
     """Highest occurrence so far and the next due date (recurring_gen.py semantics)."""
+    # With no date to count from, the first one is due at ``until``, unless the
+    # interval is too long for there ever to be a next one.
+    undated = until if after(until, step) else None
     if existing:
         latest = existing[-1]
         anchor = latest["due_date"] or (
@@ -596,10 +599,10 @@ def next_occurrence(
         )
         if anchor is not None:
             return latest["recurrence_occurrence"], after(anchor, step)
-        return latest["recurrence_occurrence"], until
+        return latest["recurrence_occurrence"], undated
     if parent["due_date"]:
         return 0, after(parent["due_date"], step)
-    return 0, until
+    return 0, undated
 
 
 def row_hash(row: dict[str, Any] | None) -> str | None:
