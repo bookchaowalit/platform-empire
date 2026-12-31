@@ -698,3 +698,52 @@ def test_provision_keeps_the_passwords_of_an_unfinished_run(
     left.unlink()
     monkeypatch.setattr(standby, "migration_files", list)
     assert standby.main([*command, "--out", str(tmp_path / "urls.json")]) == 1
+
+
+def test_a_first_copy_waits_for_no_other_one(pair: Pair) -> None:
+    one, two = pair
+    with one.connect("admin") as busy:
+        standby._lock(busy)  # what a first copy the other way round holds
+        with pytest.raises(StandbyError, match="another copy"):
+            standby.copy(one, two, first=True)
+    assert role_of(one)[0] == role_of(two)[0] == "unmarked"
+    standby.copy(one, two, first=True)
+
+
+def test_a_lock_on_the_old_primary_cannot_hold_up_a_switch(
+    pair: Pair, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    one, two = pair
+    standby.copy(one, two, first=True)
+    seen: list[str] = []
+    real = standby._same_schema
+
+    def look(src, dst) -> None:
+        seen.extend(
+            c.execute("SELECT current_setting('lock_timeout')").fetchone()[0]
+            for c in (src, dst)
+        )
+        real(src, dst)
+
+    monkeypatch.setattr(standby, "_same_schema", look)
+    standby.switch(one, two)
+    assert seen == ["15s", "15s"]
+
+
+def test_two_provisions_do_not_share_a_file(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    out = tmp_path / "urls.json"
+    monkeypatch.setenv("MADE_UP", "made-up")
+    command = ["provision", "--host", "db.test", "--admin-env", "MADE_UP"]
+    command += ["--out", str(out)]
+    inner = []
+
+    def slow(*_: object) -> None:
+        inner.append(standby.main(command))  # a second run while this one goes on
+        raise StandbyError("stopped before any password")
+
+    monkeypatch.setattr(standby, "provision_server", slow)
+    assert standby.main(command) == 1
+    assert inner == [1]
+    assert list(tmp_path.iterdir()) == []

@@ -262,8 +262,8 @@ def _load(
 
 def _copy_append_only(
     source: psycopg.Connection[Any], target: psycopg.Connection[Any], table: Table
-) -> bool:
-    """Send only the rows the target lacks; False when that does not make the tables equal."""
+) -> int | None:
+    """Send only the rows the target lacks: how many it then has, None when the tables are not equal."""
     row = _run(
         target,
         sql.SQL("SELECT max({}) - %s::interval FROM {}").format(
@@ -272,7 +272,7 @@ def _copy_append_only(
         (OVERLAP,),
     ).fetchone()
     if row is None or row[0] is None:
-        return False
+        return None
     _run(
         target,
         sql.SQL("CREATE TEMP TABLE new_rows (LIKE {}) ON COMMIT DROP").format(
@@ -294,7 +294,8 @@ def _copy_append_only(
             "INSERT INTO {} ({}) SELECT {} FROM pg_temp.new_rows ON CONFLICT DO NOTHING"
         ).format(table.ident, table.cols, table.cols),
     )
-    return fingerprint(source, table) == fingerprint(target, table)
+    ours = fingerprint(source, table)
+    return ours[0] if ours == fingerprint(target, table) else None
 
 
 def _same_schema(
@@ -316,8 +317,9 @@ def copy_rows(
     source.execute(
         "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY",
     )
-    # Somebody reading the standby may not hold up a switch: give up and roll back instead.
-    target.execute("SET LOCAL lock_timeout = '15s'")
+    # Nobody's lock on either side may hold up a switch: give up and roll back instead.
+    for conn in (source, target):
+        conn.execute("SET LOCAL lock_timeout = '15s'")
     ours = tables(source)
     _same_schema(source, target)
 
@@ -349,8 +351,12 @@ def copy_rows(
 
     counts: dict[str, int] = {}
     for table in ours:
-        done = table.label == APPEND_ONLY and _copy_append_only(source, target, table)
-        if not done:
+        count = (
+            _copy_append_only(source, target, table)
+            if table.label == APPEND_ONLY
+            else None
+        )
+        if count is None:
             _run(target, sql.SQL("TRUNCATE {}").format(table.ident))
             _load(
                 source,
@@ -359,9 +365,11 @@ def copy_rows(
                 (),
                 sql.SQL("{} ({})").format(table.ident, table.cols),
             )
-            if fingerprint(source, table) != fingerprint(target, table):
+            mine = fingerprint(source, table)
+            if mine != fingerprint(target, table):
                 raise StandbyError(f"{table.label}: the copy differs from the source")
-        counts[table.label] = fingerprint(target, table)[0]
+            count = mine[0]
+        counts[table.label] = count
 
     for (schema, name), value in sequences(source).items():
         # Unlike setval, a restart is undone with the rest of the transaction.
@@ -412,6 +420,8 @@ def copy(source: AnyCluster, target: AnyCluster, *, first: bool = False) -> dict
         if _same_database(src, dst):
             raise StandbyError("source and target are the same database")
         _lock(dst)
+        if first:  # a first copy the other way round would mark the same two databases
+            _lock(src)
         (role, epoch), (other, other_epoch) = read_role(src), read_role(dst)
         if first and role == other == "unmarked":
             src.commit()
@@ -580,7 +590,9 @@ def _fence(source: AnyCluster) -> psycopg.Connection[Any]:
     """Hold off every write to the source until this connection closes.
 
     A login that was under way during the change to read-only may still have the old default. Whatever it
-    writes waits for these locks, where the next ``end_other_sessions`` finds and ends it."""
+    writes waits for these locks, where the next ``end_other_sessions`` finds and ends it. What stays open:
+    a server process that froze between reading that default and showing itself, for as long as the whole
+    switch takes. Stop the services first where even that is too much."""
     conn = connect(source)
     try:
         conn.execute("SET LOCAL lock_timeout = '15s'")
@@ -830,16 +842,19 @@ def main(argv: list[str] | None = None) -> int:
             if args.out.is_dir():
                 raise StandbyError("--out is a folder")
             waiting = args.out.with_name(args.out.name + ".new")
-            if waiting.exists() and waiting.stat().st_size:
+            if waiting.exists():
                 raise StandbyError(
-                    f"{waiting} is left from a run that did not finish and may hold the passwords in use;"
-                    " store or move it first"
+                    f"{waiting} is of a run that still goes on, or that did not finish and may hold the"
+                    " passwords in use; store or move it first"
                 )
             if not BOOTSTRAP.is_file() or not migration_files():
                 raise StandbyError(
                     "the SQL files are not here: run this from a checkout, not from an installed package"
                 )
-            write_private_file(waiting, "")
+            try:
+                waiting.touch(mode=0o600, exist_ok=False)
+            except FileExistsError:
+                raise StandbyError(f"another run just made {waiting}") from None
 
             def save(urls: dict[str, str]) -> None:
                 write_private_file(waiting, json.dumps(urls))
@@ -851,10 +866,13 @@ def main(argv: list[str] | None = None) -> int:
                     else provision_server(args.host, args.port, key, save)
                 )
             except BaseException:
-                print(
-                    f"not finished: passwords that may already be in use are in {waiting}",
-                    file=sys.stderr,
-                )
+                if waiting.stat().st_size:
+                    print(
+                        f"not finished: passwords that may already be in use are in {waiting}",
+                        file=sys.stderr,
+                    )
+                else:  # no password was made yet
+                    waiting.unlink()
                 raise
             save(made.urls)
             os.replace(waiting, args.out)
