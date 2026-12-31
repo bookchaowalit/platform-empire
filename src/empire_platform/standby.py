@@ -110,6 +110,16 @@ def connect(cluster: AnyCluster, **kwargs: Any) -> psycopg.Connection[Any]:
     return conn
 
 
+def _run(
+    conn: psycopg.Connection[Any],
+    statement: sql.SQL | sql.Composed,
+    params: tuple[Any, ...] | None = None,
+) -> psycopg.Cursor[Any]:
+    """Run a statement whose names and literals psycopg.sql has quoted; plain strings do not type-check."""
+    # nosemgrep: python.sqlalchemy.security.sqlalchemy-execute-raw-query.sqlalchemy-execute-raw-query -- takes only psycopg sql.SQL and sql.Composed, which quotes identifiers and literals
+    return conn.execute(statement, params)
+
+
 def tables(conn: psycopg.Connection[Any]) -> list[Table]:
     rows = conn.execute(
         """
@@ -129,10 +139,11 @@ def tables(conn: psycopg.Connection[Any]) -> list[Table]:
 
 def fingerprint(conn: psycopg.Connection[Any], table: Table) -> tuple[int, str]:
     """Row count and an order-independent hash of every column of every row."""
-    row = conn.execute(
+    row = _run(
+        conn,
         sql.SQL(
             "SELECT count(*), coalesce(sum(hashtextextended(ROW({})::text, 0)::numeric), 0)::text FROM {}"
-        ).format(table.cols, table.ident)
+        ).format(table.cols, table.ident),
     ).fetchone()
     assert row is not None
     return row[0], row[1]
@@ -158,46 +169,47 @@ def read_role(conn: psycopg.Connection[Any]) -> tuple[str, int]:
     found = conn.execute("SELECT to_regclass(%s) IS NOT NULL", (STATE,)).fetchone()
     if not found or not found[0]:
         return "unmarked", 0
-    row = conn.execute(f"SELECT role, epoch FROM {STATE}").fetchone()
+    row = conn.execute("SELECT role, epoch FROM public.database_role").fetchone()
     return (row[0], row[1]) if row else ("unmarked", 0)
 
 
 def write_role(conn: psycopg.Connection[Any], role: str, epoch: int) -> None:
     """Mark the database, and make every new session of a standby read-only."""
     conn.execute(
-        f"CREATE TABLE IF NOT EXISTS {STATE} ("
+        "CREATE TABLE IF NOT EXISTS public.database_role ("
         " one boolean PRIMARY KEY DEFAULT true CHECK (one),"
         " role text NOT NULL CHECK (role IN ('primary', 'standby')),"
         " epoch bigint NOT NULL, changed_at timestamptz NOT NULL DEFAULT now())"
     )
     conn.execute(
-        f"INSERT INTO {STATE} (role, epoch) VALUES (%s, %s)"
+        "INSERT INTO public.database_role (role, epoch) VALUES (%s, %s)"
         " ON CONFLICT (one) DO UPDATE SET role = excluded.role, epoch = excluded.epoch, changed_at = now()",
         (role, epoch),
     )
-    conn.execute(
+    _run(
+        conn,
         sql.SQL("ALTER DATABASE {} SET default_transaction_read_only = {}").format(
             sql.Identifier(conn.info.dbname),
             sql.SQL("off" if role == "primary" else "on"),
-        )
+        ),
     )
 
 
 def end_other_sessions(conn: psycopg.Connection[Any], timeout: float = 15.0) -> int:
     """End the runtime sessions that still have the old read-write default, and wait until they are gone."""
-    where = (
+    where = sql.SQL(
         " FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid()"
         " AND backend_start < %s AND usename IN ('platform_api', 'tasks_api', 'tasks_publisher',"
         " 'graph_api', 'platform_monitor', 'identity_api')"
     )
     now = conn.execute("SELECT clock_timestamp()").fetchone()
     ended = len(
-        conn.execute("SELECT pg_terminate_backend(pid)" + where, now).fetchall()
+        _run(conn, sql.SQL("SELECT pg_terminate_backend(pid)") + where, now).fetchall()
     )
     deadline = time.monotonic() + timeout
     while True:
         conn.commit()  # pg_stat_activity is read afresh in each transaction
-        left = conn.execute("SELECT count(*)" + where, now).fetchone()
+        left = _run(conn, sql.SQL("SELECT count(*)") + where, now).fetchone()
         if left and not left[0]:
             return ended
         if time.monotonic() > deadline:
@@ -226,7 +238,8 @@ def _copy_append_only(
     source: psycopg.Connection[Any], target: psycopg.Connection[Any], table: Table
 ) -> bool:
     """Send only the rows the target lacks; False when that does not make the tables equal."""
-    row = target.execute(
+    row = _run(
+        target,
         sql.SQL("SELECT max({}) - %s::interval FROM {}").format(
             sql.Identifier(APPEND_ONLY_TIME), table.ident
         ),
@@ -234,10 +247,11 @@ def _copy_append_only(
     ).fetchone()
     if row is None or row[0] is None:
         return False
-    target.execute(
+    _run(
+        target,
         sql.SQL("CREATE TEMP TABLE new_rows (LIKE {}) ON COMMIT DROP").format(
             table.ident
-        )
+        ),
     )
     _load(
         source,
@@ -248,10 +262,11 @@ def _copy_append_only(
         (row[0],),
         sql.SQL("pg_temp.new_rows ({})").format(table.cols),
     )
-    target.execute(
+    _run(
+        target,
         sql.SQL(
             "INSERT INTO {} ({}) SELECT {} FROM pg_temp.new_rows ON CONFLICT DO NOTHING"
-        ).format(table.ident, table.cols, table.cols)
+        ).format(table.ident, table.cols, table.cols),
     )
     return fingerprint(source, table) == fingerprint(target, table)
 
@@ -284,16 +299,18 @@ def copy_rows(
         " WHERE NOT t.tgisinternal AND t.tgenabled <> 'D' AND n.nspname !~ '^pg_' ORDER BY 1, 2, 3"
     ).fetchall()
     for schema, name, trigger, _ in triggers:
-        target.execute(
+        _run(
+            target,
             sql.SQL("ALTER TABLE {} DISABLE TRIGGER {}").format(
                 sql.Identifier(schema, name), sql.Identifier(trigger)
-            )
+            ),
         )
     for schema, name, key, _ in keys:
-        target.execute(
+        _run(
+            target,
             sql.SQL("ALTER TABLE {} DROP CONSTRAINT {}").format(
                 sql.Identifier(schema, name), sql.Identifier(key)
-            )
+            ),
         )
 
     counts: dict[str, int] = {}
@@ -321,21 +338,23 @@ def copy_rows(
             (schema, name, value, schema, name, value is not None),
         )
     for schema, name, key, definition in keys:
-        target.execute(
+        _run(
+            target,
             sql.SQL("ALTER TABLE {} ADD CONSTRAINT {} {}").format(
                 sql.Identifier(schema, name),
                 sql.Identifier(key),
                 sql.SQL(definition),  # PostgreSQL's own text of the constraint
-            )
+            ),
         )
     modes = {"O": "ENABLE", "A": "ENABLE ALWAYS", "R": "ENABLE REPLICA"}
     for schema, name, trigger, enabled in triggers:
-        target.execute(
+        _run(
+            target,
             sql.SQL("ALTER TABLE {} {} TRIGGER {}").format(
                 sql.Identifier(schema, name),
                 sql.SQL(modes[enabled]),
                 sql.Identifier(trigger),
-            )
+            ),
         )
     return counts
 
@@ -479,16 +498,18 @@ def provision_server(host: str, port: int, password: str) -> HostedCluster:
         if not conn.execute(
             "SELECT 1 FROM pg_database WHERE datname = %s", (DATABASE,)
         ).fetchone():
-            conn.execute(
+            _run(
+                conn,
                 sql.SQL("CREATE DATABASE {} OWNER {}").format(
                     sql.Identifier(DATABASE), sql.Identifier(MIGRATOR)
-                )
+                ),
             )
         migrator_key = secrets.token_urlsafe(32)
-        conn.execute(
+        _run(
+            conn,
             sql.SQL("ALTER ROLE {} PASSWORD {}").format(
                 sql.Identifier(MIGRATOR), sql.Literal(migrator_key)
-            )
+            ),
         )
     return _finish(where, {ADMIN: admin, MIGRATOR: url(where, MIGRATOR, migrator_key)})
 
