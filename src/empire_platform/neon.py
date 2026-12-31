@@ -188,6 +188,8 @@ def ensure_runtime_roles(migrator_url: str, existing: dict[str, str]) -> dict[st
     """Create or re-key each runtime role as the migrator; returns role -> password."""
     passwords: dict[str, str] = {}
     with psycopg.connect(migrator_url, autocommit=True) as conn:
+        # A standby (standby.py) is read-only by default and gets new passwords too.
+        conn.execute("SET default_transaction_read_only = off")
         row = conn.execute(
             "SELECT rolsuper FROM pg_roles WHERE rolname = current_user"
         ).fetchone()

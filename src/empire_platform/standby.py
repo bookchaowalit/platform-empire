@@ -283,6 +283,15 @@ def _copy_append_only(
     return fingerprint(source, table) == fingerprint(target, table)
 
 
+def _same_schema(
+    source: psycopg.Connection[Any], target: psycopg.Connection[Any]
+) -> None:
+    if migrations(source) != migrations(target):
+        raise StandbyError("the databases do not have the same migrations")
+    if tables(source) != tables(target):
+        raise StandbyError("the databases do not have the same tables and columns")
+
+
 def copy_rows(
     source: psycopg.Connection[Any], target: psycopg.Connection[Any]
 ) -> dict[str, int]:
@@ -293,11 +302,8 @@ def copy_rows(
     source.execute(
         "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY",
     )
-    ours, theirs = tables(source), tables(target)
-    if migrations(source) != migrations(target):
-        raise StandbyError("the databases do not have the same migrations")
-    if ours != theirs:
-        raise StandbyError("the databases do not have the same tables and columns")
+    ours = tables(source)
+    _same_schema(source, target)
 
     keys = target.execute(
         "SELECT n.nspname, c.relname, k.conname, pg_get_constraintdef(k.oid)"
@@ -375,7 +381,7 @@ def _lock(conn: psycopg.Connection[Any]) -> None:
     row = conn.execute("SELECT pg_try_advisory_lock(%s)", (COPY_LOCK,)).fetchone()
     conn.commit()
     if not row or not row[0]:
-        raise StandbyError("another copy or switch is running on the target")
+        raise StandbyError("another copy or switch is running")
 
 
 def _same_database(a: psycopg.Connection[Any], b: psycopg.Connection[Any]) -> bool:
@@ -400,6 +406,12 @@ def copy(source: AnyCluster, target: AnyCluster, *, first: bool = False) -> dict
             raise StandbyError(
                 f"refused: the source is {role} (epoch {epoch}), the target is {other} (epoch {other_epoch})"
             )
+        if other == "unmarked":
+            # Sessions from before the mark could still write, and the next copy would drop their rows.
+            _same_schema(src, dst)
+            write_role(dst, "standby", epoch)
+            dst.commit()
+            end_other_sessions(dst)
         counts = copy_rows(src, dst)
         write_role(dst, "standby", epoch)
         dst.commit()
@@ -429,45 +441,75 @@ def compare(source: AnyCluster, target: AnyCluster) -> list[str]:
         return differ
 
 
-# The server or our own settings answered, so this is no proof that the database is down.
-NOT_DOWN = (
-    "authentication failed",
-    "pg_hba.conf",
-    "does not exist",
-    "no password supplied",
-    "certificate",
-    "could not translate host name",
-    "failed to resolve host",
-    "too many",
-    "remaining connection slots",
+# What a database that cannot be reached looks like; anything else is no proof that it is down.
+OUT_OF_REACH = (
+    "connection refused",
+    "timeout expired",
+    "no route to host",
+    "network is unreachable",
+    "no such file or directory",
+    "server closed the connection",
+    "connection reset",
 )
 
 
-def _nobody_leads(source: AnyCluster) -> int:
-    """Refuse unless the source is out of reach or a standby itself; its epoch, 0 when out of reach.
+def _is_down(error: psycopg.OperationalError) -> bool:
+    text = str(error).lower()
+    answers = [x for x in text.splitlines() if "fatal:" in x or "error:" in x]
+    # A server that answers is up, except Neon's gateway for a project out of free hours.
+    if any("exceeded" not in x or "quota" not in x for x in answers):
+        return False
+    return bool(answers) or any(words in text for words in OUT_OF_REACH)
+
+
+def _reach(source: AnyCluster) -> psycopg.Connection[Any] | None:
+    """A session on the source, or None when it is down for every role.
 
     Every role is tried: an old key of one of them does not mean the others cannot write."""
     roles = list(source.urls) if isinstance(source, HostedCluster) else [ADMIN]
     for role in roles:
         try:
-            source.connect(role, connect_timeout=15).close()
+            source.connect(role, connect_timeout=5).close()
         except psycopg.OperationalError as error:
-            if any(words in str(error).lower() for words in NOT_DOWN):
+            if not _is_down(error):
                 raise StandbyError(
                     f"refused: the source turned {role} away, which does not show that it is down"
                 ) from None
         else:
             try:
-                with connect(source) as src:
-                    old, epoch = read_role(src)
+                return connect(source)
             except psycopg.OperationalError:
-                old, epoch = "unknown", 0  # one role gets in, so it is up
-            if old == "standby":
-                return epoch
-            raise StandbyError(
-                "the source answers: switch without --source-is-down, or two databases take writes"
-            )
-    return 0
+                raise StandbyError(
+                    f"refused: the source answers {role}, so it is not down"
+                ) from None
+    return None
+
+
+def _take_over(source: AnyCluster, target: AnyCluster) -> int:
+    """Promote the standby when nothing else leads; the locks stay until that is kept."""
+    with connect(target) as dst:
+        _lock(dst)
+        role, epoch = read_role(dst)
+        if role != "standby":
+            raise StandbyError(f"refused: the target is {role}, not a standby")
+        src = _reach(source)
+        try:
+            if src is not None:
+                if _same_database(src, dst):
+                    raise StandbyError("source and target are the same database")
+                _lock(src)  # a switch between the two holds it while both are standbys
+                old, old_epoch = read_role(src)
+                if old != "standby":
+                    raise StandbyError(
+                        "the source answers: switch without --source-is-down, or two databases take writes"
+                    )
+                epoch = max(epoch, old_epoch)
+            write_role(dst, "primary", epoch + 1)
+            dst.commit()
+        finally:
+            if src is not None:
+                src.close()
+    return epoch + 1
 
 
 def _settle(source: AnyCluster, target: AnyCluster, epoch: int) -> bool:
@@ -483,6 +525,7 @@ def _settle(source: AnyCluster, target: AnyCluster, epoch: int) -> bool:
                 return True
             # Still holding the lock, so nothing can promote the target meanwhile.
             with connect(source) as src:
+                _lock(src)
                 write_role(src, "primary", epoch)
     except (psycopg.Error, StandbyError):
         raise StandbyError(
@@ -507,15 +550,7 @@ def switch(
                 "refused: from here nobody can see whether a service still reaches the source; stop the"
                 " services that write to it, then add --services-are-stopped"
             )
-        old_epoch = _nobody_leads(source)
-        with connect(target) as dst:
-            _lock(dst)
-            role, epoch = read_role(dst)
-            if role != "standby":
-                raise StandbyError(f"refused: the target is {role}, not a standby")
-            epoch = max(epoch, old_epoch) + 1
-            write_role(dst, "primary", epoch)
-            dst.commit()
+        epoch = _take_over(source, target)
         return {
             "epoch": epoch,
             "last_copy_only": True,
@@ -533,6 +568,7 @@ def switch(
         src = connect(source)
         if _same_database(src, dst):
             raise StandbyError("source and target are the same database")
+        _lock(src)
         old, old_epoch = read_role(src)
         if old != "primary" or epoch > old_epoch:
             raise StandbyError(f"refused: the source is {old} (epoch {old_epoch})")
@@ -570,6 +606,8 @@ def rejoin(source: AnyCluster, target: AnyCluster) -> None:
 
     Rows it took after the last copy are lost by the next ``copy``; look at them first."""
     with connect(source) as src, connect(target) as dst:
+        _lock(dst)
+        _lock(src)
         (role, epoch), (other, other_epoch) = read_role(src), read_role(dst)
         if role != "primary" or other_epoch >= epoch:
             raise StandbyError(
@@ -676,6 +714,8 @@ def main(argv: list[str] | None = None) -> int:
             if not key:
                 raise StandbyError(f"{name or '--admin-env'} is not set")
             # Find out that the file cannot be written before any password changes, not after.
+            if args.out.is_dir():
+                raise StandbyError("--out is a folder")
             waiting = args.out.with_name(args.out.name + ".new")
             write_private_file(waiting, "")
             made = (

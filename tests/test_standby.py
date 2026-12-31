@@ -12,7 +12,7 @@ from conftest import create_workspace, local_test_cluster
 
 from empire_platform import standby
 from empire_platform.devdb import Cluster, HostedCluster, bootstrap, migrate
-from empire_platform.neon import RUNTIME_ROLES
+from empire_platform.neon import RUNTIME_ROLES, ensure_runtime_roles
 from empire_platform.standby import StandbyError
 
 Pair = tuple[HostedCluster, HostedCluster]
@@ -401,7 +401,69 @@ def test_provision_checks_the_file_before_any_password_changes(
     called = []
     monkeypatch.setattr(standby, "provision_server", lambda *_: called.append(1))
     monkeypatch.setenv("MADE_UP", "made-up")
-    out = str(tmp_path / "missing" / "urls.json")
     command = ["provision", "--host", "db.test", "--admin-env", "MADE_UP"]
-    assert standby.main([*command, "--out", out]) == 1
+    for out in (tmp_path / "missing" / "urls.json", tmp_path):
+        assert standby.main([*command, "--out", str(out)]) == 1
     assert called == []
+
+
+def test_recovery_waits_for_a_switch_that_is_under_way(
+    pair: Pair, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    one, two = pair
+    standby.copy(one, two, first=True)
+    real, seen = standby.copy_rows, []
+
+    def meanwhile(src, dst):
+        # Both are standbys now: the moment in which somebody could let the old primary back in.
+        with pytest.raises(StandbyError, match="running"):
+            standby.switch(two, one, **DOWN)
+        seen.append(True)
+        return real(src, dst)
+
+    monkeypatch.setattr(standby, "copy_rows", meanwhile)
+    standby.switch(one, two)
+    assert seen
+    assert (role_of(one), role_of(two)) == (("standby", 2), ("primary", 2))
+
+
+def test_the_same_database_twice_is_refused(pair: Pair) -> None:
+    one, two = pair
+    standby.copy(one, two, first=True)
+    with pytest.raises(StandbyError, match="same database"):
+        standby.switch(two, two, **DOWN)
+    assert role_of(two)[0] == "standby"
+
+
+@pytest.mark.parametrize(
+    ("text", "down"),
+    [
+        ("connection refused", True),
+        ("connection timeout expired", True),
+        ("ERROR:  Your account or project has exceeded the quota.", True),
+        ("FATAL:  the database system is starting up", False),
+        ("FATAL:  password authentication failed for user x", False),
+        ("connection refused\nFATAL:  sorry, too many clients already", False),
+        ("failed to resolve host", False),
+        ("something new", False),
+    ],
+)
+def test_only_an_outage_counts_as_one(text: str, down: bool) -> None:
+    assert standby._is_down(psycopg.OperationalError(text)) is down
+
+
+def test_the_first_copy_ends_sessions_that_could_still_write(pair: Pair) -> None:
+    one, two = pair
+    session = two.connect("platform_api", autocommit=True)
+    standby.copy(one, two, first=True)
+    with pytest.raises(psycopg.OperationalError):
+        session.execute("SELECT 1")
+
+
+def test_a_read_only_database_can_get_new_passwords(server: Cluster) -> None:
+    with server.connect("postgres", "postgres", autocommit=True) as conn:
+        conn.execute("DROP DATABASE IF EXISTS empire WITH (FORCE)")
+        conn.execute("CREATE DATABASE empire OWNER empire_migrator")
+        conn.execute("ALTER DATABASE empire SET default_transaction_read_only = on")
+    made = ensure_runtime_roles(hosted(server, "empire").urls["admin"], {})
+    assert set(made) == set(RUNTIME_ROLES)

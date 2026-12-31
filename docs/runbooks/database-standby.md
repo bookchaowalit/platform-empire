@@ -42,7 +42,9 @@ switch the primary is the other database: exchange the two names in that unit, o
    primary (it has the newest rows) back in with
    `switch --source <standby> --target <old primary> --source-is-down --services-are-stopped`.
 2. Point the services at the new primary (their `EMPIRE_DB_URL_*` and `IDENTITY_DATABASE_URL`) and redeploy them.
-   Until then their writes fail; they cannot reach the wrong database.
+   Until then their writes fail; they cannot reach the wrong database. Do the same for the nightly backup
+   (`BACKUP_URL_EMPIRE` of `ops-backups/db-backup`): on Railway its login is `db_backup`, on Neon the migrator,
+   which bypasses row-level security. The next morning check that the new dump is there.
 3. Check `/readyz`, read a task and write one. Then `copy` the other way, so there is a standby again.
 
 Going back is the same with the two names exchanged.
@@ -54,7 +56,7 @@ Going back is the same with the two names exchanged.
 2. `empire-standby switch --source <primary> --target <standby> --source-is-down --services-are-stopped`. It
    refuses while the primary answers or turns a login away. What was written after the last copy (at most an hour
    when the timer runs) is not in the standby.
-3. Point the services at the new primary, as above.
+3. Point the services and the nightly backup at the new primary, as above.
 4. When the old primary answers again it still believes it leads. Look first at what it has that the new one does
    not (`compare`), then `empire-standby rejoin --source <new primary> --target <old primary>` and `copy`.
    That `copy` replaces the old primary's rows.
