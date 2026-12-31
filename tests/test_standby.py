@@ -572,3 +572,72 @@ def test_the_backup_login_reads_everything_and_writes_nothing(
         )
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             conn.execute("UPDATE platform.workspaces SET slug = slug")
+
+
+def test_the_older_of_two_standbys_cannot_take_over(pair: Pair) -> None:
+    one, two = pair
+    standby.copy(one, two, first=True)
+    with one.connect("admin") as conn:
+        standby.write_role(
+            conn, "standby", 2
+        )  # a switch that broke off after this step
+    with pytest.raises(StandbyError, match="newer"):
+        standby.switch(one, two, **DOWN)
+    assert standby.switch(two, one, **DOWN)["epoch"] == 3
+
+
+def test_a_rejoined_database_needs_a_copy_before_it_can_lead(pair: Pair) -> None:
+    one, two = pair
+    standby.copy(one, two, first=True)
+    gone = HostedCluster({"admin": "postgresql:///one?host=/nowhere&user=postgres"})
+    standby.switch(gone, two, **DOWN)
+    standby.rejoin(two, one)
+    with pytest.raises(StandbyError, match="never"):
+        standby.switch(gone, one, **DOWN)
+    standby.copy(two, one)
+    assert role_of(one) == ("standby", 2)
+
+
+def test_an_interrupted_first_copy_still_ends_old_sessions(
+    pair: Pair, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    one, two = pair
+    session = two.connect("platform_api", autocommit=True)
+    monkeypatch.setattr(standby, "end_other_sessions", lambda *_: 1 / 0)
+    with pytest.raises(ZeroDivisionError):
+        standby.copy(one, two, first=True)
+    monkeypatch.undo()
+    standby.copy(one, two)
+    with pytest.raises(psycopg.OperationalError):
+        session.execute("SELECT 1")
+
+
+def test_a_waiting_write_is_ended_although_the_answer_to_the_promotion_was_lost(
+    pair: Pair, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    one, two = pair
+    standby.copy(one, two, first=True)
+    mark, writers, refused = standby.write_role, [], []
+
+    def writes(session: psycopg.Connection) -> None:
+        try:
+            add_with(session, "too-late")
+        except psycopg.Error as error:
+            refused.append(error)
+
+    def kept_then_cut(conn, role, epoch):
+        mark(conn, role, epoch)
+        if role == "primary":
+            late = one.connect("platform_api")
+            late.execute("SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE")
+            late.commit()
+            writers.append(threading.Thread(target=writes, args=(late,)))
+            writers[0].start()
+            conn.commit()
+            conn.close()
+
+    monkeypatch.setattr(standby, "write_role", kept_then_cut)
+    assert standby.switch(one, two)["epoch"] == 2
+    writers[0].join(timeout=20)
+    assert refused
+    assert slugs(one) == set()

@@ -55,8 +55,9 @@ Going back is the same with the two names exchanged.
 1. Make sure that no service can still write to the primary. That you cannot reach it does not show that they
    cannot: stop the services, or see their own errors.
 2. `empire-standby switch --source <primary> --target <standby> --source-is-down --services-are-stopped`. It
-   refuses while the primary answers or turns a login away. What was written after the last copy (at most an hour
-   when the timer runs) is not in the standby.
+   refuses while the primary answers or turns a login away. What was written after the last copy is not in the
+   standby. See first how old that copy is: `systemctl --user status empire-standby-copy.service` on WSL. An hour
+   is the aim, not a promise.
 3. Point the services and the nightly backup at the new primary, as above.
 4. When the old primary answers again it still believes it leads. Look first at what it has that the new one does
    not (`compare`), then `empire-standby rejoin --source <new primary> --target <old primary>` and `copy`.

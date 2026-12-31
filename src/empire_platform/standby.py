@@ -409,7 +409,9 @@ def copy(source: AnyCluster, target: AnyCluster, *, first: bool = False) -> dict
             raise StandbyError(
                 f"refused: the source is {role} (epoch {epoch}), the target is {other} (epoch {other_epoch})"
             )
-        if other == "unmarked":
+        if (
+            not other_epoch
+        ):  # new, given back by `rejoin`, or a first copy that broke off
             # Sessions from before the mark could still write, and the next copy would drop their rows.
             # Epoch 0 says that it holds no copy yet, so it cannot take over.
             _same_schema(src, dst)
@@ -509,7 +511,10 @@ def _take_over(source: AnyCluster, target: AnyCluster) -> int:
                     raise StandbyError(
                         "the source answers: switch without --source-is-down, or two databases take writes"
                     )
-                epoch = max(epoch, old_epoch)
+                if old_epoch > epoch:
+                    raise StandbyError(
+                        "refused: both are standbys and the source has the newer rows; exchange the two names"
+                    )
             write_role(dst, "primary", epoch + 1)
             dst.commit()
         finally:
@@ -545,6 +550,17 @@ def _settle(
             " see `status` and the runbook"
         ) from None
     return False
+
+
+def _end_late_sessions(source: AnyCluster) -> None:
+    try:
+        with connect(source) as src:
+            end_other_sessions(src)
+    except (psycopg.Error, StandbyError) as error:
+        print(
+            f"warning: could not end the last sessions of the old primary ({type(error).__name__})",
+            file=sys.stderr,
+        )
 
 
 def _fence(source: AnyCluster) -> psycopg.Connection[Any]:
@@ -614,10 +630,17 @@ def switch(
         src.commit()
         ended += end_other_sessions(src)
     except BaseException:
-        for conn in (dst, src, fence):
+        for conn in (dst, src):
             if conn is not None:
                 conn.close()
-        if not begun or not _settle(source, target, old_epoch, epoch):
+        promoted: bool | None = None
+        try:
+            promoted = begun and _settle(source, target, old_epoch, epoch)
+        finally:
+            # While the fence still stands: what waits behind it must not write once it falls.
+            if promoted is not False:
+                _end_late_sessions(source)
+        if not promoted:
             raise
     finally:
         for conn in (dst, src, fence):
@@ -644,7 +667,8 @@ def rejoin(source: AnyCluster, target: AnyCluster) -> None:
             raise StandbyError(
                 f"refused: the source is {role} (epoch {epoch}), the target is {other} (epoch {other_epoch})"
             )
-        write_role(dst, "standby", other_epoch)
+        # Epoch 0: its rows are not a copy of the new primary, so it cannot take over before the next one.
+        write_role(dst, "standby", 0)
         dst.commit()
         end_other_sessions(dst)
 
@@ -706,7 +730,8 @@ def provision_server(host: str, port: int, password: str, save: Save) -> HostedC
         _backup_role(conn, backup_key)
         _run(
             conn,
-            sql.SQL("ALTER ROLE {} PASSWORD {}").format(
+            # As on Neon: the token rotation looks up its workspace as this role.
+            sql.SQL("ALTER ROLE {} BYPASSRLS PASSWORD {}").format(
                 sql.Identifier(MIGRATOR), sql.Literal(migrator_key)
             ),
         )
