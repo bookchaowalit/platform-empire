@@ -403,11 +403,16 @@ def copy_rows(
     return counts
 
 
-def _lock(conn: psycopg.Connection[Any]) -> None:
-    row = conn.execute("SELECT pg_try_advisory_lock(%s)", (COPY_LOCK,)).fetchone()
-    conn.commit()
-    if not row or not row[0]:
-        raise StandbyError("another copy or switch is running")
+def _lock(conn: psycopg.Connection[Any], wait: float = 0) -> None:
+    deadline = time.monotonic() + wait
+    while True:
+        row = conn.execute("SELECT pg_try_advisory_lock(%s)", (COPY_LOCK,)).fetchone()
+        conn.commit()
+        if row and row[0]:
+            return
+        if time.monotonic() >= deadline:
+            raise StandbyError("another copy or switch is running")
+        time.sleep(0.2)
 
 
 def _same_database(a: psycopg.Connection[Any], b: psycopg.Connection[Any]) -> bool:
@@ -561,9 +566,10 @@ def _settle(
     Asked on new connections, since a broken one is a usual reason to be here."""
     try:
         with connect(target) as dst, connect(source) as src:
-            # Free only when the broken sessions, and any commit they were in, have ended.
-            _lock(dst)
-            _lock(src)
+            # Free only when the broken sessions, and any commit they were in, have ended. The server
+            # needs a moment for that after we closed them.
+            _lock(dst, wait=15)
+            _lock(src, wait=15)
             now, old = read_role(dst), read_role(src)
             if now == ("primary", epoch + 1):
                 return True

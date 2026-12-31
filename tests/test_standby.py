@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import threading
+import time
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -778,5 +779,41 @@ def test_a_migration_during_the_copy_stops_it(
     with pytest.raises(StandbyError, match="migrations"):
         standby.switch(one, two)
     monkeypatch.undo()
+    assert role_of(one)[0] == "primary"
+    add(one, "still-works")
+
+
+def test_a_failed_switch_waits_for_its_own_sessions_to_end(
+    pair: Pair, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    one, two = pair
+    standby.copy(one, two, first=True)
+    slow: list[threading.Thread] = []
+    slow_sessions: list[psycopg.Connection] = []
+    real_lock = standby._lock
+
+    def broken(*_: object) -> dict[str, int]:
+        # Stands for the server that has not yet noticed that the broken session is gone.
+        def let_go() -> None:
+            time.sleep(1)
+            holder.close()
+
+        for conn in slow_sessions:
+            conn.close()
+        holder = one.connect("admin")
+        real_lock(holder, wait=5)
+        slow.append(threading.Thread(target=let_go))
+        slow[0].start()
+        raise StandbyError("no")
+
+    def remember(conn: psycopg.Connection, wait: float = 0) -> None:
+        real_lock(conn, wait)
+        slow_sessions.append(conn)
+
+    monkeypatch.setattr(standby, "_lock", remember)
+    monkeypatch.setattr(standby, "copy_rows", broken)
+    with pytest.raises(StandbyError, match=r"^no$"):
+        standby.switch(one, two)
+    slow[0].join()
     assert role_of(one)[0] == "primary"
     add(one, "still-works")
