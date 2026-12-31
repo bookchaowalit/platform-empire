@@ -1,0 +1,603 @@
+"""A second database that can take over: copy, compare, switch.
+
+    empire-standby provision --host HOST --port PORT --admin-env NAME --out FILE
+    empire-standby provision --neon-project NAME --out FILE
+    empire-standby copy    --source RAILWAY_URLS --target NEON_URLS
+    empire-standby compare --source RAILWAY_URLS --target NEON_URLS
+    empire-standby status  --source RAILWAY_URLS --target NEON_URLS
+    empire-standby switch  --source RAILWAY_URLS --target NEON_URLS [--source-is-down]
+
+``--source`` and ``--target`` name environment variables, filled by the secret
+store. Each holds one database as JSON, ``{"<role>": "<connection URL>"}``; the
+role ``admin`` is the one that copies (a superuser, or on Neon the migrator,
+which bypasses row-level security). ``provision`` writes that JSON to an
+owner-only file for the secret store to take in.
+
+Both databases get their tables, policies and grants from the migrations of this
+repository; ``copy`` moves rows only. It works in one transaction on the target:
+foreign keys are dropped and user triggers disabled, the rows are loaded, every
+table is compared with the source snapshot, and the keys and triggers come back.
+Any difference rolls everything back, so the standby is always one whole copy.
+
+``public.database_role`` says which database is the primary. A copy is refused
+unless the source is the primary and the target is not, so a stale database can
+never overwrite the newer one. ``switch`` makes the old primary read-only first,
+copies what is left, and only then lets the standby take writes. Pointing the
+services at the new primary is a separate step (docs/runbooks/database-standby.md).
+Nothing secret and no row content is ever printed.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import secrets
+import sys
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import psycopg
+from psycopg import sql
+
+from empire_platform.devdb import (
+    BOOTSTRAP,
+    DATABASE,
+    AnyCluster,
+    HostedCluster,
+    migrate,
+    write_private_file,
+)
+from empire_platform.neon import (
+    MIGRATOR,
+    Neon,
+    NeonError,
+    ensure_migrator,
+    ensure_project,
+    ensure_runtime_roles,
+    url,
+)
+
+ADMIN = "admin"
+STATE = "public.database_role"
+# Appended to, never changed (a trigger refuses updates), and most of the bytes: only new rows are sent.
+APPEND_ONLY = "platform.authorization_decisions"
+APPEND_ONLY_TIME = "decided_at"
+# A row can become visible later than its timestamp says (a long transaction): look back this far.
+OVERLAP = "1 hour"
+COPY_LOCK = 4_120_231  # one copy or switch at a time per target
+
+
+class StandbyError(RuntimeError):
+    pass
+
+
+@dataclass(frozen=True)
+class Table:
+    schema: str
+    name: str
+    columns: tuple[str, ...]
+
+    @property
+    def label(self) -> str:
+        return f"{self.schema}.{self.name}"
+
+    @property
+    def ident(self) -> sql.Composable:
+        return sql.Identifier(self.schema, self.name)
+
+    @property
+    def cols(self) -> sql.Composable:
+        return sql.SQL(", ").join(map(sql.Identifier, self.columns))
+
+
+def connect(cluster: AnyCluster, **kwargs: Any) -> psycopg.Connection[Any]:
+    role = ADMIN
+    if isinstance(cluster, HostedCluster):
+        if ADMIN not in cluster.urls:
+            role = MIGRATOR
+        kwargs.setdefault("connect_timeout", 15)
+    conn = cluster.connect(role, **kwargs)
+    # Text forms must be equal on both sides; a standby is read-only by default, this session is not.
+    conn.execute("SET TIME ZONE 'UTC'")
+    conn.execute("SET extra_float_digits = 1")
+    conn.execute("SET search_path = pg_catalog")
+    conn.execute("SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE")
+    conn.commit()
+    return conn
+
+
+def tables(conn: psycopg.Connection[Any]) -> list[Table]:
+    rows = conn.execute(
+        """
+        SELECT n.nspname, c.relname, array_agg(a.attname::text ORDER BY a.attname)
+        FROM pg_class c
+        JOIN pg_namespace n ON n.oid = c.relnamespace
+        JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0
+             AND NOT a.attisdropped AND a.attgenerated = ''
+        WHERE c.relkind = 'r' AND n.nspname !~ '^pg_' AND n.nspname <> 'information_schema'
+          AND n.nspname || '.' || c.relname NOT IN ('public.schema_migrations', %s)
+        GROUP BY 1, 2 ORDER BY 1, 2
+        """,
+        (STATE,),
+    ).fetchall()
+    return [Table(s, t, tuple(c)) for s, t, c in rows]
+
+
+def fingerprint(conn: psycopg.Connection[Any], table: Table) -> tuple[int, str]:
+    """Row count and an order-independent hash of every column of every row."""
+    row = conn.execute(
+        sql.SQL(
+            "SELECT count(*), coalesce(sum(hashtextextended(ROW({})::text, 0)::numeric), 0)::text FROM {}"
+        ).format(table.cols, table.ident)
+    ).fetchone()
+    assert row is not None
+    return row[0], row[1]
+
+
+def sequences(conn: psycopg.Connection[Any]) -> dict[tuple[str, str], int | None]:
+    return {
+        (s, n): v
+        for s, n, v in conn.execute(
+            "SELECT schemaname, sequencename, last_value FROM pg_sequences ORDER BY 1, 2"
+        ).fetchall()
+    }
+
+
+def migrations(conn: psycopg.Connection[Any]) -> set[tuple[str, str]]:
+    return set(
+        conn.execute("SELECT name, sha256 FROM public.schema_migrations").fetchall()
+    )
+
+
+def read_role(conn: psycopg.Connection[Any]) -> tuple[str, int]:
+    """(role, epoch); a database nobody marked is ('unmarked', 0)."""
+    found = conn.execute("SELECT to_regclass(%s) IS NOT NULL", (STATE,)).fetchone()
+    if not found or not found[0]:
+        return "unmarked", 0
+    row = conn.execute(f"SELECT role, epoch FROM {STATE}").fetchone()
+    return (row[0], row[1]) if row else ("unmarked", 0)
+
+
+def write_role(conn: psycopg.Connection[Any], role: str, epoch: int) -> None:
+    """Mark the database, and make every new session of a standby read-only."""
+    conn.execute(
+        f"CREATE TABLE IF NOT EXISTS {STATE} ("
+        " one boolean PRIMARY KEY DEFAULT true CHECK (one),"
+        " role text NOT NULL CHECK (role IN ('primary', 'standby')),"
+        " epoch bigint NOT NULL, changed_at timestamptz NOT NULL DEFAULT now())"
+    )
+    conn.execute(
+        f"INSERT INTO {STATE} (role, epoch) VALUES (%s, %s)"
+        " ON CONFLICT (one) DO UPDATE SET role = excluded.role, epoch = excluded.epoch, changed_at = now()",
+        (role, epoch),
+    )
+    conn.execute(
+        sql.SQL("ALTER DATABASE {} SET default_transaction_read_only = {}").format(
+            sql.Identifier(conn.info.dbname),
+            sql.SQL("off" if role == "primary" else "on"),
+        )
+    )
+
+
+def end_other_sessions(conn: psycopg.Connection[Any], timeout: float = 15.0) -> int:
+    """End the runtime sessions that still have the old read-write default, and wait until they are gone."""
+    where = (
+        " FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid()"
+        " AND backend_start < %s AND usename IN ('platform_api', 'tasks_api', 'tasks_publisher',"
+        " 'graph_api', 'platform_monitor', 'identity_api')"
+    )
+    now = conn.execute("SELECT clock_timestamp()").fetchone()
+    ended = len(
+        conn.execute("SELECT pg_terminate_backend(pid)" + where, now).fetchall()
+    )
+    deadline = time.monotonic() + timeout
+    while True:
+        conn.commit()  # pg_stat_activity is read afresh in each transaction
+        left = conn.execute("SELECT count(*)" + where, now).fetchone()
+        if left and not left[0]:
+            return ended
+        if time.monotonic() > deadline:
+            raise StandbyError("sessions of the old primary did not end")
+        time.sleep(0.2)
+
+
+def _load(
+    source: psycopg.Connection[Any],
+    target: psycopg.Connection[Any],
+    query: sql.Composable,
+    params: tuple[Any, ...],
+    into: sql.Composable,
+) -> None:
+    with (
+        source.cursor() as read,
+        target.cursor() as write,
+        read.copy(sql.SQL("COPY ({}) TO STDOUT").format(query), params) as rows,
+        write.copy(sql.SQL("COPY {} FROM STDIN").format(into)) as sink,
+    ):
+        for chunk in rows:
+            sink.write(chunk)
+
+
+def _copy_append_only(
+    source: psycopg.Connection[Any], target: psycopg.Connection[Any], table: Table
+) -> bool:
+    """Send only the rows the target lacks; False when that does not make the tables equal."""
+    row = target.execute(
+        sql.SQL("SELECT max({}) - %s::interval FROM {}").format(
+            sql.Identifier(APPEND_ONLY_TIME), table.ident
+        ),
+        (OVERLAP,),
+    ).fetchone()
+    if row is None or row[0] is None:
+        return False
+    target.execute(
+        sql.SQL("CREATE TEMP TABLE new_rows (LIKE {}) ON COMMIT DROP").format(
+            table.ident
+        )
+    )
+    _load(
+        source,
+        target,
+        sql.SQL("SELECT {} FROM {} WHERE {} >= %s").format(
+            table.cols, table.ident, sql.Identifier(APPEND_ONLY_TIME)
+        ),
+        (row[0],),
+        sql.SQL("pg_temp.new_rows ({})").format(table.cols),
+    )
+    target.execute(
+        sql.SQL(
+            "INSERT INTO {} ({}) SELECT {} FROM pg_temp.new_rows ON CONFLICT DO NOTHING"
+        ).format(table.ident, table.cols, table.cols)
+    )
+    return fingerprint(source, table) == fingerprint(target, table)
+
+
+def copy_rows(
+    source: psycopg.Connection[Any], target: psycopg.Connection[Any]
+) -> dict[str, int]:
+    """Make the target's rows equal to one snapshot of the source; the caller commits.
+
+    Raises before anything is kept when the schemas or the loaded rows differ."""
+    source.commit()  # leave any open transaction, so the isolation level can be set
+    source.execute(
+        "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY",
+    )
+    ours, theirs = tables(source), tables(target)
+    if migrations(source) != migrations(target):
+        raise StandbyError("the databases do not have the same migrations")
+    if ours != theirs:
+        raise StandbyError("the databases do not have the same tables and columns")
+
+    keys = target.execute(
+        "SELECT n.nspname, c.relname, k.conname, pg_get_constraintdef(k.oid)"
+        " FROM pg_constraint k JOIN pg_class c ON c.oid = k.conrelid"
+        " JOIN pg_namespace n ON n.oid = c.relnamespace"
+        " WHERE k.contype = 'f' AND k.conparentid = 0 ORDER BY 1, 2, 3"
+    ).fetchall()
+    triggers = target.execute(
+        "SELECT n.nspname, c.relname, t.tgname, t.tgenabled FROM pg_trigger t"
+        " JOIN pg_class c ON c.oid = t.tgrelid JOIN pg_namespace n ON n.oid = c.relnamespace"
+        " WHERE NOT t.tgisinternal AND t.tgenabled <> 'D' AND n.nspname !~ '^pg_' ORDER BY 1, 2, 3"
+    ).fetchall()
+    for schema, name, trigger, _ in triggers:
+        target.execute(
+            sql.SQL("ALTER TABLE {} DISABLE TRIGGER {}").format(
+                sql.Identifier(schema, name), sql.Identifier(trigger)
+            )
+        )
+    for schema, name, key, _ in keys:
+        target.execute(
+            sql.SQL("ALTER TABLE {} DROP CONSTRAINT {}").format(
+                sql.Identifier(schema, name), sql.Identifier(key)
+            )
+        )
+
+    counts: dict[str, int] = {}
+    for table in ours:
+        done = table.label == APPEND_ONLY and _copy_append_only(source, target, table)
+        if not done:
+            target.execute(sql.SQL("TRUNCATE {}").format(table.ident))
+            _load(
+                source,
+                target,
+                sql.SQL("SELECT {} FROM {}").format(table.cols, table.ident),
+                (),
+                sql.SQL("{} ({})").format(table.ident, table.cols),
+            )
+            if fingerprint(source, table) != fingerprint(target, table):
+                raise StandbyError(f"{table.label}: the copy differs from the source")
+        counts[table.label] = fingerprint(target, table)[0]
+
+    for (schema, name), value in sequences(source).items():
+        # A sequence nobody used yet has no last value: start it again from its first one.
+        target.execute(
+            "SELECT setval(format('%%I.%%I', %s::text, %s::text)::regclass,"
+            " coalesce(%s::bigint, (SELECT start_value FROM pg_sequences"
+            " WHERE schemaname = %s AND sequencename = %s)), %s)",
+            (schema, name, value, schema, name, value is not None),
+        )
+    for schema, name, key, definition in keys:
+        target.execute(
+            sql.SQL("ALTER TABLE {} ADD CONSTRAINT {} {}").format(
+                sql.Identifier(schema, name),
+                sql.Identifier(key),
+                sql.SQL(definition),  # PostgreSQL's own text of the constraint
+            )
+        )
+    modes = {"O": "ENABLE", "A": "ENABLE ALWAYS", "R": "ENABLE REPLICA"}
+    for schema, name, trigger, enabled in triggers:
+        target.execute(
+            sql.SQL("ALTER TABLE {} {} TRIGGER {}").format(
+                sql.Identifier(schema, name),
+                sql.SQL(modes[enabled]),
+                sql.Identifier(trigger),
+            )
+        )
+    return counts
+
+
+def _lock(conn: psycopg.Connection[Any]) -> None:
+    row = conn.execute("SELECT pg_try_advisory_lock(%s)", (COPY_LOCK,)).fetchone()
+    conn.commit()
+    if not row or not row[0]:
+        raise StandbyError("another copy or switch is running on the target")
+
+
+def _same_database(a: psycopg.Connection[Any], b: psycopg.Connection[Any]) -> bool:
+    question = "SELECT system_identifier, current_database() FROM pg_control_system()"
+    return a.execute(question).fetchone() == b.execute(question).fetchone()
+
+
+def copy(source: AnyCluster, target: AnyCluster, *, first: bool = False) -> dict:
+    """Refresh the standby from the primary. ``first`` also marks two unmarked databases."""
+    started = time.monotonic()
+    with connect(source) as src, connect(target) as dst:
+        if _same_database(src, dst):
+            raise StandbyError("source and target are the same database")
+        _lock(dst)
+        (role, epoch), (other, other_epoch) = read_role(src), read_role(dst)
+        if first and role == other == "unmarked":
+            src.commit()
+            write_role(src, "primary", 1)
+            src.commit()
+            role, epoch = "primary", 1
+        if role != "primary" or other == "primary" or other_epoch > epoch:
+            raise StandbyError(
+                f"refused: the source is {role} (epoch {epoch}), the target is {other} (epoch {other_epoch})"
+            )
+        counts = copy_rows(src, dst)
+        write_role(dst, "standby", epoch)
+        dst.commit()
+    return {
+        "tables": len(counts),
+        "rows": sum(counts.values()),
+        "seconds": round(time.monotonic() - started, 1),
+    }
+
+
+def compare(source: AnyCluster, target: AnyCluster) -> list[str]:
+    """The tables whose rows differ now; empty means equal."""
+    with connect(source) as src, connect(target) as dst:
+        for conn in (src, dst):
+            conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        if migrations(src) != migrations(dst):
+            return ["public.schema_migrations"]
+        ours, theirs = tables(src), {t.label: t for t in tables(dst)}
+        differ = [
+            t.label
+            for t in ours
+            if theirs.get(t.label) != t or fingerprint(src, t) != fingerprint(dst, t)
+        ]
+        if sequences(src) != sequences(dst):
+            differ.append("sequences")
+        return differ
+
+
+def switch(
+    source: AnyCluster, target: AnyCluster, *, source_is_down: bool = False
+) -> dict:
+    """Let the standby take over. With ``source_is_down`` the last copy is all there is."""
+    started = time.monotonic()
+    with connect(target) as dst:
+        _lock(dst)
+        role, epoch = read_role(dst)
+        if role != "standby":
+            raise StandbyError(f"refused: the target is {role}, not a standby")
+        if source_is_down:
+            try:
+                connect(source).close()
+            except psycopg.OperationalError:
+                pass
+            else:
+                raise StandbyError(
+                    "the source answers: switch without --source-is-down, or two databases take writes"
+                )
+            write_role(dst, "primary", epoch + 1)
+            dst.commit()
+            return {
+                "epoch": epoch + 1,
+                "last_copy_only": True,
+                "seconds": round(time.monotonic() - started, 1),
+            }
+        with connect(source) as src:
+            if _same_database(src, dst):
+                raise StandbyError("source and target are the same database")
+            old, old_epoch = read_role(src)
+            if old != "primary" or epoch > old_epoch:
+                raise StandbyError(f"refused: the source is {old} (epoch {old_epoch})")
+            # First no more writes on the old primary, then the last rows, then writes on the new one.
+            write_role(src, "standby", old_epoch)
+            src.commit()
+            try:
+                ended = end_other_sessions(src)
+                src.commit()
+                counts = copy_rows(src, dst)
+                write_role(dst, "primary", old_epoch + 1)
+                dst.commit()
+            except BaseException:
+                dst.rollback()
+                src.rollback()
+                write_role(src, "primary", old_epoch)
+                src.commit()
+                raise
+    return {
+        "epoch": old_epoch + 1,
+        "last_copy_only": False,
+        "ended_sessions": ended,
+        "rows": sum(counts.values()),
+        "seconds": round(time.monotonic() - started, 1),
+    }
+
+
+def rejoin(source: AnyCluster, target: AnyCluster) -> None:
+    """Make an old primary that came back a standby again: its writes stop here.
+
+    Rows it took after the last copy are lost by the next ``copy``; look at them first."""
+    with connect(source) as src, connect(target) as dst:
+        (role, epoch), (other, other_epoch) = read_role(src), read_role(dst)
+        if role != "primary" or other_epoch >= epoch:
+            raise StandbyError(
+                f"refused: the source is {role} (epoch {epoch}), the target is {other} (epoch {other_epoch})"
+            )
+        write_role(dst, "standby", other_epoch)
+        dst.commit()
+        end_other_sessions(dst)
+
+
+def provision_server(host: str, port: int, password: str) -> HostedCluster:
+    """Roles, grants and tables on an empty PostgreSQL server we are superuser of."""
+    where = f"{host}:{port}"
+    admin = url(where, "postgres", password)
+    with psycopg.connect(
+        re.sub(rf"/{DATABASE}\?", "/postgres?", admin), autocommit=True
+    ) as conn:
+        conn.execute(BOOTSTRAP.read_text(encoding="utf-8"))
+        if not conn.execute(
+            "SELECT 1 FROM pg_database WHERE datname = %s", (DATABASE,)
+        ).fetchone():
+            conn.execute(
+                sql.SQL("CREATE DATABASE {} OWNER {}").format(
+                    sql.Identifier(DATABASE), sql.Identifier(MIGRATOR)
+                )
+            )
+        migrator_key = secrets.token_urlsafe(32)
+        conn.execute(
+            sql.SQL("ALTER ROLE {} PASSWORD {}").format(
+                sql.Identifier(MIGRATOR), sql.Literal(migrator_key)
+            )
+        )
+    return _finish(where, {ADMIN: admin, MIGRATOR: url(where, MIGRATOR, migrator_key)})
+
+
+def provision_neon(neon: Neon, name: str, region: str) -> HostedCluster:
+    """The same on a Neon project, where the migrator is the strongest role we have."""
+    project, branch, host = ensure_project(neon, name, region)
+    return _finish(
+        host, {MIGRATOR: url(host, MIGRATOR, ensure_migrator(neon, project, branch))}
+    )
+
+
+def _finish(where: str, urls: dict[str, str]) -> HostedCluster:
+    """Give every runtime role a new key, then apply the migrations."""
+    keys = ensure_runtime_roles(urls.get(ADMIN, urls[MIGRATOR]), {})
+    cluster = HostedCluster(
+        {**urls, **{role: url(where, role, key) for role, key in keys.items()}}
+    )
+    migrate(cluster)
+    return cluster
+
+
+def from_variable(name: str) -> HostedCluster:
+    """The database whose URLs are in this environment variable."""
+    try:
+        urls = json.loads(os.environ.get(name) or "null")
+    except ValueError:
+        urls = None
+    if not isinstance(urls, dict) or MIGRATOR not in urls:
+        raise StandbyError(f"{name} does not hold the URLs of a database")
+    return HostedCluster({str(role): str(value) for role, value in urls.items()})
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="empire-standby", description=(__doc__ or "").splitlines()[0]
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+    make = sub.add_parser("provision")
+    make.add_argument("--host")
+    make.add_argument("--port", type=int, default=5432)
+    make.add_argument(
+        "--admin-env",
+        metavar="NAME",
+        help="name of the environment variable with the superuser's password",
+    )
+    make.add_argument("--neon-project", metavar="NAME", help="with NEON_API_KEY set")
+    make.add_argument("--region", default="aws-ap-southeast-1")
+    make.add_argument("--out", type=Path, required=True)
+    for name in ("copy", "compare", "status", "switch", "rejoin"):
+        command = sub.add_parser(name)
+        command.add_argument("--source", required=True, metavar="NAME")
+        command.add_argument("--target", required=True, metavar="NAME")
+        if name == "copy":
+            command.add_argument("--first", action="store_true")
+        if name == "switch":
+            command.add_argument("--source-is-down", action="store_true")
+    args = parser.parse_args(argv)
+
+    try:
+        if args.command == "provision":
+            if bool(args.host) == bool(args.neon_project):
+                raise StandbyError("give either --host or --neon-project")
+            name = "NEON_API_KEY" if args.neon_project else args.admin_env
+            key = os.environ.get(name or "", "")
+            if not key:
+                raise StandbyError(f"{name or '--admin-env'} is not set")
+            made = (
+                provision_neon(Neon(key), args.neon_project, args.region)
+                if args.neon_project
+                else provision_server(args.host, args.port, key)
+            )
+            write_private_file(args.out, json.dumps(made.urls))
+            print(json.dumps({"provisioned": True}))
+            return 0
+        source, target = from_variable(args.source), from_variable(args.target)
+        if args.command == "copy":
+            print(json.dumps(copy(source, target, first=args.first)))
+        elif args.command == "switch":
+            print(
+                json.dumps(switch(source, target, source_is_down=args.source_is_down))
+            )
+        elif args.command == "rejoin":
+            rejoin(source, target)
+            print(json.dumps({"rejoined": True}))
+        elif args.command == "status":
+            for name, cluster in (("source", source), ("target", target)):
+                try:
+                    with connect(cluster) as conn:
+                        role, epoch = read_role(conn)
+                    print(json.dumps({name: role, "epoch": epoch}))
+                except psycopg.OperationalError:
+                    print(json.dumps({name: "does not answer"}))
+        else:
+            differ = compare(source, target)
+            print(json.dumps({"equal": not differ, "differ": differ}))
+            return 1 if differ else 0
+    except (StandbyError, NeonError) as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 1
+    except psycopg.Error as error:
+        # Never the server's text: it can quote a row or a connection string.
+        print(
+            f"error: {type(error).__name__} {error.sqlstate or ''}".rstrip(),
+            file=sys.stderr,
+        )
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
