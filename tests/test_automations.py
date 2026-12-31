@@ -435,3 +435,19 @@ def test_catalog_export_reads_only_the_catalog():
         "catalog.concept:read",
         "catalog.metric-definition:read",
     ]
+
+
+def test_reporting_reader_reads_the_finance_registry_and_writes_nothing():
+    """The owner allowed it to read the eight finance cells (2026-12-31), never to change them."""
+    reader = next(a for a in REGISTRY["automations"] if a["id"] == "reporting-reader")
+    assert {
+        "budgets.budget-plan:read",
+        "business-assets.asset:read",
+        "cash-flow.cashflow-plan:read",
+        "liabilities.liability:read",
+        "reconciliations.reconciliation:read",
+        "subscriptions.subscription:read",
+        "tax.tax-item:read",
+        "transactions.transaction:read",
+    } <= set(reader["scopes"])
+    assert all(scope.endswith(":read") for scope in reader["scopes"])
