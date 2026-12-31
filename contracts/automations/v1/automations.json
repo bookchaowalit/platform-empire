@@ -276,6 +276,7 @@
     {
       "id": "reporting-reader",
       "readers": [
+        "infra/scripts/cli/finance-os-cli.py",
         "infra/scripts/platform/monitor_health.py",
         "infra/scripts/sync/gmail_daily_digest.py",
         "infra/scripts/sync/task_email_digest.py",
@@ -295,12 +296,15 @@
         "infra/scripts/workflows/finance_local_readiness.py",
         "infra/scripts/workflows/personal_operating_review.py"
       ],
-      "does": "reads tasks and counts for briefings, diaries, digests, alerts, and status reports",
+      "does": "reads tasks, counts and the finance registry for briefings, diaries, digests, alerts, and status reports",
       "scopes": [
         "automation.automation-log:read",
         "automation.automation-rule:read",
         "automation.cron-job:read",
         "automation.workflow-pipeline:read",
+        "budgets.budget-plan:read",
+        "business-assets.asset:read",
+        "cash-flow.cashflow-plan:read",
         "decisions.decision:read",
         "goals.goal-context-link:read",
         "goals.goal-metric:read",
@@ -317,6 +321,7 @@
         "intake.source:read",
         "intake.x-post:read",
         "intake.x-sighting:read",
+        "liabilities.liability:read",
         "notifications.notification:read",
         "notifications.rule:read",
         "operating.cycle-goal-link:read",
@@ -332,6 +337,7 @@
         "projects.work-item-goal-task-link:read",
         "projects.work-item-task-link:read",
         "projects.work-item:read",
+        "reconciliations.reconciliation:read",
         "roles-skills.personal-role-context-link:read",
         "roles-skills.personal-role-goal-link:read",
         "roles-skills.personal-role-project-link:read",
@@ -344,7 +350,10 @@
         "roles-skills.role-skill-link:read",
         "roles-skills.skill-category:read",
         "roles-skills.skill:read",
-        "tasks.task:read"
+        "subscriptions.subscription:read",
+        "tasks.task:read",
+        "tax.tax-item:read",
+        "transactions.transaction:read"
       ]
     },
     {

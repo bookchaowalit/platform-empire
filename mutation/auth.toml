@@ -1,0 +1,13 @@
+# cosmic-ray: which token is accepted, and as whom
+[cosmic-ray]
+module-path = "services/tasks/tasks_api/auth.py"
+timeout = 90.0
+excluded-modules = []
+test-command = ".venv/bin/python -B -m pytest -x -q -p no:cacheprovider tests/test_devtoken.py tests/test_identity_issuer_trust.py tests/test_platform_http.py tests/test_remote_mcp.py tests/test_tasks_api.py tests/test_auth_edges.py"
+
+[cosmic-ray.distributor]
+name = "local"
+
+[cosmic-ray.filters.operators-filter]
+# "X | None" in annotations is never run (postponed annotations), so changing it proves nothing.
+exclude-operators = ["core/ReplaceBinaryOperator_BitOr_.*"]

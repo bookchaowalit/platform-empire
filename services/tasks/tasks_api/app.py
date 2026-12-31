@@ -42,6 +42,7 @@ from psycopg.rows import DictRow, dict_row, tuple_row
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.concurrency import run_in_threadpool
 
+from empire_platform._sentry import capture
 from empire_platform.token_exchange import MCP_ISSUER
 from tasks_api.auth import (
     HARD_MAX_LIFETIME_SECONDS,
@@ -560,7 +561,7 @@ def recurrence_step(rule: str | None) -> timedelta | None:
         if match:
             try:
                 step = timedelta(days=int(match.group(1)) * days)
-            except OverflowError:
+            except (OverflowError, ValueError):  # ValueError: thousands of digits
                 return None
             return (
                 step if step > timedelta(0) else None
@@ -568,9 +569,16 @@ def recurrence_step(rule: str | None) -> timedelta | None:
     return None
 
 
+def after(day: date, step: timedelta) -> date | None:
+    try:
+        return day + step
+    except OverflowError:  # past the last date there is
+        return None
+
+
 def next_occurrence(
     parent: dict[str, Any], existing: list[dict[str, Any]], step: timedelta, until: date
-) -> tuple[int, date]:
+) -> tuple[int, date | None]:
     """Highest occurrence so far and the next due date (recurring_gen.py semantics)."""
     if existing:
         latest = existing[-1]
@@ -578,10 +586,10 @@ def next_occurrence(
             latest["completed_at"].date() if latest["completed_at"] else None
         )
         if anchor is not None:
-            return latest["recurrence_occurrence"], anchor + step
+            return latest["recurrence_occurrence"], after(anchor, step)
         return latest["recurrence_occurrence"], until
     if parent["due_date"]:
-        return 0, parent["due_date"] + step
+        return 0, after(parent["due_date"], step)
     return 0, until
 
 
@@ -615,6 +623,18 @@ def create_app(
             correlation_id.reset(token)
         response.headers["X-Correlation-Id"] = value
         return response
+
+    @app.exception_handler(psycopg.OperationalError)
+    def unavailable(request: HttpRequest, exc: psycopg.OperationalError):
+        # A lost connection, a full disk, a cancelled statement: nothing was committed
+        # that the caller was told about, so they try again.
+        capture(exc)
+        return JSONResponse({"detail": {"error": "unavailable"}}, status_code=503)
+
+    @app.exception_handler(psycopg.DataError)
+    def invalid_value(request: HttpRequest, exc: psycopg.DataError):
+        # A NUL character, or a number larger than its column.
+        return JSONResponse({"detail": {"error": "invalid_value"}}, status_code=422)
 
     def principal(
         authorization: Annotated[str | None, Header()] = None,
@@ -751,6 +771,11 @@ def create_app(
                 assert begun is not None  # a SELECT without FROM always yields one row
                 execution = begun["id"]
                 enforce(conn, request)
+            except psycopg.errors.UniqueViolation as exc:
+                # The Idempotency-Key is taken: the same create is under way, or its task is gone.
+                raise HTTPException(
+                    status_code=409, detail={"error": "conflict"}
+                ) from exc
             except (
                 AuthorizationDenied,
                 psycopg.errors.InsufficientPrivilege,
@@ -1787,7 +1812,11 @@ def create_app(
             ).fetchall()
             occurrence, next_due = next_occurrence(parent, existing, step, body.until)
             created: list[Task] = []
-            while next_due <= body.until and len(created) < MAX_OCCURRENCES_PER_CALL:
+            while (
+                next_due is not None
+                and next_due <= body.until
+                and len(created) < MAX_OCCURRENCES_PER_CALL
+            ):
                 occurrence += 1
                 row = conn.execute(
                     "INSERT INTO tasks.tasks (workspace_id, title, description, priority, project, tags, category,"
@@ -1816,10 +1845,7 @@ def create_app(
                 if row is not None:
                     emit(conn, caller, execution, "created", row["id"], None, row)
                     created.append(to_task(row))
-                try:
-                    next_due = next_due + step
-                except OverflowError:
-                    break
+                next_due = after(next_due, step)
             return OccurrenceResult(created=created, existing=len(existing))
 
     # ── relations: links, assignments, role suggestions, types ──────────

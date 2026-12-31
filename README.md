@@ -39,6 +39,16 @@ Run the optional TaskStore HTTP contract tests with a local `platform-ops-cli` c
 SOLO_OPS_ROOT=/path/to/platform-ops-cli .venv/bin/python -m pytest -q tests/test_task_store_contract.py
 ```
 
+### Deeper tests
+
+Property (Hypothesis, derandomized), fault and upgrade tests run with the other tests
+(`tests/test_properties.py`, `test_faults.py`, `test_upgrade.py`). Two more are run by hand:
+
+```bash
+.venv/bin/python scripts/load_tasks_api.py   # 2 minutes of load on a throwaway database; fails past its limits
+python3 scripts/mutation.py                  # mutation testing of the money and token code
+```
+
 ### Tasks API probes
 
 `GET /health` reports process liveness. `GET /readyz` reports whether the Tasks
@@ -129,6 +139,12 @@ when `GITHUB_APP_ID` and `GITHUB_APP_PRIVATE_KEY` are set, a GitHub App installa
 owner down-scoped to `issues`, `contents` and `metadata` read (`src/empire_platform/github_app.py`).
 Host, schedule and setup: [runbook](docs/runbooks/backlog-sync.md)
 and architecture-docs ADR-0006.
+
+## Linear mirror
+
+`empire-linear-mirror intake|mirror [--apply]` (`src/empire_platform/linear_mirror.py`): the Tasks
+API owns every task and Linear only shows a copy. Run by hand, a dry run without `--apply`.
+Setup, drift and undo: [runbook](docs/runbooks/linear-mirror.md).
 
 ## Stripe reconcile
 
