@@ -317,7 +317,7 @@ def copy_rows(
     for table in ours:
         done = table.label == APPEND_ONLY and _copy_append_only(source, target, table)
         if not done:
-            target.execute(sql.SQL("TRUNCATE {}").format(table.ident))
+            _run(target, sql.SQL("TRUNCATE {}").format(table.ident))
             _load(
                 source,
                 target,
