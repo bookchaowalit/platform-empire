@@ -37,6 +37,7 @@ import re
 import secrets
 import sys
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -54,6 +55,7 @@ from empire_platform.devdb import (
 )
 from empire_platform.neon import (
     MIGRATOR,
+    RUNTIME_ROLES,
     Neon,
     NeonError,
     ensure_migrator,
@@ -63,6 +65,7 @@ from empire_platform.neon import (
 )
 
 ADMIN = "admin"
+BACKUP = "db_backup"
 STATE = "public.database_role"
 # Appended to, never changed (a trigger refuses updates), and most of the bytes: only new rows are sent.
 APPEND_ONLY = "platform.authorization_decisions"
@@ -408,8 +411,9 @@ def copy(source: AnyCluster, target: AnyCluster, *, first: bool = False) -> dict
             )
         if other == "unmarked":
             # Sessions from before the mark could still write, and the next copy would drop their rows.
+            # Epoch 0 says that it holds no copy yet, so it cannot take over.
             _same_schema(src, dst)
-            write_role(dst, "standby", epoch)
+            write_role(dst, "standby", 0)
             dst.commit()
             end_other_sessions(dst)
         counts = copy_rows(src, dst)
@@ -492,6 +496,8 @@ def _take_over(source: AnyCluster, target: AnyCluster) -> int:
         role, epoch = read_role(dst)
         if role != "standby":
             raise StandbyError(f"refused: the target is {role}, not a standby")
+        if not epoch:
+            raise StandbyError("refused: the target never got a whole copy")
         src = _reach(source)
         try:
             if src is not None:
@@ -512,27 +518,49 @@ def _take_over(source: AnyCluster, target: AnyCluster) -> int:
     return epoch + 1
 
 
-def _settle(source: AnyCluster, target: AnyCluster, epoch: int) -> bool:
+def _settle(
+    source: AnyCluster, target: AnyCluster, epoch: int, target_epoch: int
+) -> bool:
     """After a switch broke off: did the target take over? If it did not, the source takes writes again.
 
     Asked on new connections, since a broken one is a usual reason to be here."""
     try:
-        with connect(target) as dst:
-            _lock(
-                dst
-            )  # free only when the broken session, and any commit it was in, has ended
-            if read_role(dst) == ("primary", epoch + 1):
+        with connect(target) as dst, connect(source) as src:
+            # Free only when the broken sessions, and any commit they were in, have ended.
+            _lock(dst)
+            _lock(src)
+            now, old = read_role(dst), read_role(src)
+            if now == ("primary", epoch + 1):
                 return True
-            # Still holding the lock, so nothing can promote the target meanwhile.
-            with connect(source) as src:
-                _lock(src)
-                write_role(src, "primary", epoch)
+            # Give the source back only when nobody else changed anything since.
+            if now != ("standby", target_epoch) or old not in (
+                ("standby", epoch + 1),
+                ("primary", epoch),
+            ):
+                raise StandbyError("changed meanwhile")
+            write_role(src, "primary", epoch)
     except (psycopg.Error, StandbyError):
         raise StandbyError(
             "the switch broke off and it is not known which database leads: both may refuse writes;"
             " see `status` and the runbook"
         ) from None
     return False
+
+
+def _fence(source: AnyCluster) -> psycopg.Connection[Any]:
+    """Hold off every write to the source until this connection closes.
+
+    A login that was under way during the change to read-only may still have the old default. Whatever it
+    writes waits for these locks, where the next ``end_other_sessions`` finds and ends it."""
+    conn = connect(source)
+    try:
+        conn.execute("SET LOCAL lock_timeout = '15s'")
+        for table in tables(conn):
+            _run(conn, sql.SQL("LOCK TABLE {} IN SHARE MODE").format(table.ident))
+    except BaseException:
+        conn.close()
+        raise
+    return conn
 
 
 def switch(
@@ -558,7 +586,7 @@ def switch(
         }
     ended, counts = 0, {}
     dst = connect(target)
-    src = None
+    src = fence = None
     begun = False
     try:
         _lock(dst)
@@ -578,18 +606,21 @@ def switch(
         write_role(src, "standby", old_epoch + 1)
         src.commit()
         ended = end_other_sessions(src)
-        src.commit()
+        fence = _fence(source)
+        ended += end_other_sessions(src)
         counts = copy_rows(src, dst)
         write_role(dst, "primary", old_epoch + 1)
         dst.commit()
+        src.commit()
+        ended += end_other_sessions(src)
     except BaseException:
-        for conn in (dst, src):
+        for conn in (dst, src, fence):
             if conn is not None:
                 conn.close()
-        if not begun or not _settle(source, target, old_epoch):
+        if not begun or not _settle(source, target, old_epoch, epoch):
             raise
     finally:
-        for conn in (dst, src):
+        for conn in (dst, src, fence):
             if conn is not None:
                 conn.close()
     return {
@@ -618,7 +649,37 @@ def rejoin(source: AnyCluster, target: AnyCluster) -> None:
         end_other_sessions(dst)
 
 
-def provision_server(host: str, port: int, password: str) -> HostedCluster:
+Save = Callable[[dict[str, str]], None]
+
+
+def _backup_role(conn: psycopg.Connection[Any], key: str) -> None:
+    """The nightly backup's login: reads every row, writes nothing."""
+    present = conn.execute(
+        "SELECT 1 FROM pg_roles WHERE rolname = %s", (BACKUP,)
+    ).fetchone()
+    _run(
+        conn,
+        sql.SQL(
+            "{} ROLE {} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE BYPASSRLS INHERIT PASSWORD {}"
+        ).format(
+            sql.SQL("ALTER" if present else "CREATE"),
+            sql.Identifier(BACKUP),
+            sql.Literal(key),
+        ),
+    )
+    _run(
+        conn,
+        sql.SQL("GRANT pg_read_all_data TO {}").format(sql.Identifier(BACKUP)),
+    )
+    _run(
+        conn,
+        sql.SQL("GRANT CONNECT ON DATABASE {} TO {}").format(
+            sql.Identifier(DATABASE), sql.Identifier(BACKUP)
+        ),
+    )
+
+
+def provision_server(host: str, port: int, password: str, save: Save) -> HostedCluster:
     """Roles, grants and tables on an empty PostgreSQL server we are superuser of."""
     where = f"{host}:{port}"
     admin = url(where, "postgres", password)
@@ -635,30 +696,43 @@ def provision_server(host: str, port: int, password: str) -> HostedCluster:
                     sql.Identifier(DATABASE), sql.Identifier(MIGRATOR)
                 ),
             )
-        migrator_key = secrets.token_urlsafe(32)
+        migrator_key, backup_key = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
+        urls = {
+            ADMIN: admin,
+            MIGRATOR: url(where, MIGRATOR, migrator_key),
+            BACKUP: url(where, BACKUP, backup_key),
+        }
+        save(urls)
+        _backup_role(conn, backup_key)
         _run(
             conn,
             sql.SQL("ALTER ROLE {} PASSWORD {}").format(
                 sql.Identifier(MIGRATOR), sql.Literal(migrator_key)
             ),
         )
-    return _finish(where, {ADMIN: admin, MIGRATOR: url(where, MIGRATOR, migrator_key)})
+    return _finish(where, urls, save)
 
 
-def provision_neon(neon: Neon, name: str, region: str) -> HostedCluster:
+def provision_neon(neon: Neon, name: str, region: str, save: Save) -> HostedCluster:
     """The same on a Neon project, where the migrator is the strongest role we have."""
     project, branch, host = ensure_project(neon, name, region)
     return _finish(
-        host, {MIGRATOR: url(host, MIGRATOR, ensure_migrator(neon, project, branch))}
+        host,
+        {MIGRATOR: url(host, MIGRATOR, ensure_migrator(neon, project, branch))},
+        save,
     )
 
 
-def _finish(where: str, urls: dict[str, str]) -> HostedCluster:
-    """Give every runtime role a new key, then apply the migrations."""
-    keys = ensure_runtime_roles(urls.get(ADMIN, urls[MIGRATOR]), {})
-    cluster = HostedCluster(
-        {**urls, **{role: url(where, role, key) for role, key in keys.items()}}
-    )
+def _finish(where: str, urls: dict[str, str], save: Save) -> HostedCluster:
+    """Give every runtime role a new key, then apply the migrations.
+
+    The keys are saved before the server gets them: a step that fails later locks nobody out."""
+    planned = {
+        role: url(where, role, secrets.token_urlsafe(32)) for role in RUNTIME_ROLES
+    }
+    cluster = HostedCluster({**urls, **planned})
+    save(cluster.urls)
+    ensure_runtime_roles(urls.get(ADMIN, urls[MIGRATOR]), planned)
     migrate(cluster)
     return cluster
 
@@ -718,12 +792,23 @@ def main(argv: list[str] | None = None) -> int:
                 raise StandbyError("--out is a folder")
             waiting = args.out.with_name(args.out.name + ".new")
             write_private_file(waiting, "")
-            made = (
-                provision_neon(Neon(key), args.neon_project, args.region)
-                if args.neon_project
-                else provision_server(args.host, args.port, key)
-            )
-            write_private_file(waiting, json.dumps(made.urls))
+
+            def save(urls: dict[str, str]) -> None:
+                write_private_file(waiting, json.dumps(urls))
+
+            try:
+                made = (
+                    provision_neon(Neon(key), args.neon_project, args.region, save)
+                    if args.neon_project
+                    else provision_server(args.host, args.port, key, save)
+                )
+            except BaseException:
+                print(
+                    f"not finished: passwords that may already be in use are in {waiting}",
+                    file=sys.stderr,
+                )
+                raise
+            save(made.urls)
             os.replace(waiting, args.out)
             print(json.dumps({"provisioned": True}))
             return 0

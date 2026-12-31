@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import threading
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -49,7 +50,11 @@ def pair(server: Cluster) -> Pair:
 
 
 def add(cluster: HostedCluster, slug: str) -> None:
-    with cluster.connect("platform_api") as conn:
+    add_with(cluster.connect("platform_api"), slug)
+
+
+def add_with(session: psycopg.Connection, slug: str) -> None:
+    with session as conn:
         workspace = create_workspace(conn, slug, ["tasks.task:read"])
         conn.execute(
             "SELECT * FROM platform.authorize(%s, %s, 'tasks.task:read', 'task', 'x', %s)",
@@ -467,3 +472,100 @@ def test_a_read_only_database_can_get_new_passwords(server: Cluster) -> None:
         conn.execute("ALTER DATABASE empire SET default_transaction_read_only = on")
     made = ensure_runtime_roles(hosted(server, "empire").urls["admin"], {})
     assert set(made) == set(RUNTIME_ROLES)
+
+
+def test_a_login_that_slipped_through_cannot_write_on_the_old_primary(
+    pair: Pair, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    one, two = pair
+    standby.copy(one, two, first=True)
+    real, late, refused = standby.copy_rows, [], []
+
+    def writes() -> None:
+        try:
+            add_with(late[0], "too-late")
+        except psycopg.Error as error:
+            refused.append(error)
+
+    def slipped(src, dst):
+        # A session with the old read-write default that no drain has seen.
+        conn = one.connect("platform_api")
+        conn.execute("SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE")
+        conn.commit()
+        late.append(conn)
+        writer = threading.Thread(target=writes)
+        writer.start()
+        late.append(writer)
+        return real(src, dst)
+
+    monkeypatch.setattr(standby, "copy_rows", slipped)
+    standby.switch(one, two)
+    late[1].join(timeout=20)
+    assert refused
+    assert slugs(one) == slugs(two) == set()
+
+
+def test_a_standby_without_a_whole_copy_cannot_take_over(
+    pair: Pair, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    one, two = pair
+    add(one, "alpha")
+
+    def broken(*_: object) -> dict[str, int]:
+        raise StandbyError("no")
+
+    monkeypatch.setattr(standby, "copy_rows", broken)
+    with pytest.raises(StandbyError):
+        standby.copy(one, two, first=True)
+    gone = HostedCluster({"admin": "postgresql:///one?host=/nowhere&user=postgres"})
+    with pytest.raises(StandbyError, match="never"):
+        standby.switch(gone, two, **DOWN)
+    monkeypatch.undo()
+    standby.copy(one, two)
+    assert slugs(two) == {"alpha"}
+
+
+def test_a_failed_switch_does_not_undo_what_somebody_did_since(pair: Pair) -> None:
+    one, two = pair
+    standby.copy(one, two, first=True)
+    standby.switch(one, two)
+    standby.switch(two, one)
+    standby.switch(one, two)
+    # An older switch (epoch 1 to 2) that broke off now looks at what became of it.
+    with pytest.raises(StandbyError, match="not known"):
+        standby._settle(one, two, 1, 1)
+    assert (role_of(one), role_of(two)) == (("standby", 4), ("primary", 4))
+
+
+def test_new_passwords_are_saved_before_the_server_gets_them(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    saved: list[dict[str, str]] = []
+
+    def fails(_admin: str, planned: dict[str, str]) -> None:
+        assert saved
+        assert saved[-1].items() >= planned.items()
+        raise psycopg.OperationalError("gone")
+
+    monkeypatch.setattr(standby, "ensure_runtime_roles", fails)
+    with pytest.raises(psycopg.OperationalError):
+        standby._finish("db.test", {"empire_migrator": "made-up"}, saved.append)
+    assert set(RUNTIME_ROLES) < set(saved[-1])
+
+
+def test_the_backup_login_reads_everything_and_writes_nothing(
+    pair: Pair, server: Cluster, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    one, _ = pair
+    add(one, "alpha")
+    monkeypatch.setattr(standby, "DATABASE", "one")
+    with one.connect("admin", autocommit=True) as conn:
+        standby._backup_role(conn, "made-up")
+        standby._backup_role(conn, "made-up-again")
+    where = one.urls["admin"].replace("user=postgres", "user=db_backup")
+    with psycopg.connect(where) as conn:
+        assert conn.execute("SELECT count(*) FROM platform.workspaces").fetchone() == (
+            1,
+        )
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            conn.execute("UPDATE platform.workspaces SET slug = slug")

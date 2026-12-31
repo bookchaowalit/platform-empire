@@ -22,7 +22,8 @@ secret run --from /empire-platform:EMPIRE_PG_RAILWAY_URLS,EMPIRE_PG_NEON_URLS --
 The three services in the project platform-empire reach the Railway database over the private network
 (`empire-postgres.railway.internal`); the identity service, the nightly backup and the hourly copy come from
 outside through a TCP proxy on port 5432. When the proxy is made again it
-gets another address: run `provision` again and store the new URLs (this gives every role a new password).
+gets another address: run `provision` again and store the new URLs (this gives every role a new password, the
+backup login too). When it stops half-way, the passwords it may have set are in the `--out` file with `.new`.
 
 ## Refresh the standby
 
@@ -43,7 +44,7 @@ switch the primary is the other database: exchange the two names in that unit, o
    `switch --source <standby> --target <old primary> --source-is-down --services-are-stopped`.
 2. Point the services at the new primary (their `EMPIRE_DB_URL_*` and `IDENTITY_DATABASE_URL`) and redeploy them.
    Until then their writes fail; they cannot reach the wrong database. Do the same for the nightly backup
-   (`BACKUP_URL_EMPIRE` of `ops-backups/db-backup`): on Railway its login is `db_backup`, on Neon the migrator,
+   (`BACKUP_URL_EMPIRE` of `ops-backups/db-backup`): on Railway its login is `db_backup` (`provision` makes it), on Neon the migrator,
    which bypasses row-level security. The next morning check that the new dump is there.
 3. Check `/readyz`, read a task and write one. Then `copy` the other way, so there is a standby again.
 
