@@ -6,6 +6,7 @@ import json
 import threading
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 
 import psycopg
 import pytest
@@ -479,7 +480,9 @@ def test_a_login_that_slipped_through_cannot_write_on_the_old_primary(
 ) -> None:
     one, two = pair
     standby.copy(one, two, first=True)
-    real, late, refused = standby.copy_rows, [], []
+    real = standby.copy_rows
+    late: list[Any] = []
+    refused: list[psycopg.Error] = []
 
     def writes() -> None:
         try:
