@@ -727,7 +727,7 @@ def test_a_lock_on_the_old_primary_cannot_hold_up_a_switch(
 
     monkeypatch.setattr(standby, "_same_schema", look)
     standby.switch(one, two)
-    assert seen == ["15s", "15s"]
+    assert set(seen) == {"15s"}
 
 
 def test_two_provisions_do_not_share_a_file(
@@ -747,3 +747,36 @@ def test_two_provisions_do_not_share_a_file(
     assert standby.main(command) == 1
     assert inner == [1]
     assert list(tmp_path.iterdir()) == []
+
+
+def test_a_routine_copy_never_replaces_a_database_nobody_marked(pair: Pair) -> None:
+    one, two = pair
+    with one.connect("admin") as conn:
+        standby.write_role(conn, "primary", 1)
+    add(two, "not-a-standby")
+    with pytest.raises(StandbyError, match="--first"):
+        standby.copy(one, two)
+    assert "not-a-standby" in slugs(two)
+    assert role_of(two)[0] == "unmarked"
+    standby.copy(one, two, first=True)
+    assert role_of(two) == ("standby", 1)
+
+
+def test_a_migration_during_the_copy_stops_it(
+    pair: Pair, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    one, two = pair
+    standby.copy(one, two, first=True)
+    real, asked = standby.migrations, []
+
+    def later(conn: psycopg.Connection) -> set[tuple[str, str]]:
+        asked.append(conn)
+        # source, target, source, target: the last look finds one more on the target
+        return real(conn) | ({("9999", "x")} if len(asked) == 4 else set())
+
+    monkeypatch.setattr(standby, "migrations", later)
+    with pytest.raises(StandbyError, match="migrations"):
+        standby.switch(one, two)
+    monkeypatch.undo()
+    assert role_of(one)[0] == "primary"
+    add(one, "still-works")

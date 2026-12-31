@@ -398,6 +398,8 @@ def copy_rows(
                 sql.Identifier(trigger),
             ),
         )
+    # One that was applied since the first look may have changed rows that were just replaced.
+    _same_schema(source, target)
     return counts
 
 
@@ -414,7 +416,7 @@ def _same_database(a: psycopg.Connection[Any], b: psycopg.Connection[Any]) -> bo
 
 
 def copy(source: AnyCluster, target: AnyCluster, *, first: bool = False) -> dict:
-    """Refresh the standby from the primary. ``first`` also marks two unmarked databases."""
+    """Refresh the standby from the primary. ``first`` also accepts a database nobody marked."""
     started = time.monotonic()
     with connect(source) as src, connect(target) as dst:
         if _same_database(src, dst):
@@ -428,6 +430,11 @@ def copy(source: AnyCluster, target: AnyCluster, *, first: bool = False) -> dict
             write_role(src, "primary", 1)
             src.commit()
             role, epoch = "primary", 1
+        if other == "unmarked" and not first:
+            raise StandbyError(
+                "refused: the target is unmarked, so it may be another database in use; a new standby needs"
+                " --first, which replaces every row it has"
+            )
         if role != "primary" or other == "primary" or other_epoch > epoch:
             raise StandbyError(
                 f"refused: the source is {role} (epoch {epoch}), the target is {other} (epoch {other_epoch})"

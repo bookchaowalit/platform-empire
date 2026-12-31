@@ -61,7 +61,8 @@ Going back is the same with the two names exchanged.
 2. `empire-standby switch --source <primary> --target <standby> --source-is-down --services-are-stopped`. It
    refuses while the primary answers or turns a login away. What was written after the last copy is not in the
    standby. See first how old that copy is: `empire-standby status`, the standby's `at` is the time of its last
-   whole copy. An hour is the aim, not a promise.
+   whole copy. An hour is the aim, not a promise. When the command breaks off, run `status` before anything else:
+   if the standby is `primary` with a higher epoch, it did take over, so go on with step 3.
 3. Point the services and the nightly backup at the new primary, as above.
 4. When the old primary answers again it still believes it leads. Look first at what it has that the new one does
    not (`compare`), then `empire-standby rejoin --source <new primary> --target <old primary>` and `copy`.
