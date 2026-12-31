@@ -186,6 +186,7 @@ def test_production_tokens(cluster, monkeypatch, tmp_path):
     assert cells.main(["grant", "--workspace", slug, "--cell", "subscriptions"]) == 0
     assert cells.main(["grant", "--workspace", slug, "--cell", "tax"]) == 0
     assert cells.main(["grant", "--workspace", slug, "--cell", "accounts"]) == 0
+    assert cells.main(["grant", "--workspace", slug, "--cell", "analysis"]) == 0
     keys, tokens = tmp_path / "keys", tmp_path / "tokens"
     generate_keys(keys)
     assert (
@@ -396,6 +397,19 @@ def test_owner_cli_is_a_registered_automation():
         "infra/scripts/workflows/finance_historical_recovery.py",
     }
     assert set(owner["scopes"]) <= {
+        "analysis.ai-run:read",
+        "analysis.artifact:read",
+        "analysis.artifact:write",
+        "analysis.baseline:read",
+        "analysis.evidence:read",
+        "analysis.evidence:write",
+        "analysis.link:read",
+        "analysis.link:write",
+        "analysis.project:read",
+        "analysis.project:write",
+        "analysis.review:read",
+        "analysis.revision:read",
+        "analysis.share:read",
         "tasks.task:read",
         "tasks.task:write",
         "tasks.status:write",
