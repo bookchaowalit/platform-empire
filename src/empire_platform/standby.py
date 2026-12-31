@@ -5,7 +5,8 @@
     empire-standby copy    --source RAILWAY_URLS --target NEON_URLS
     empire-standby compare --source RAILWAY_URLS --target NEON_URLS
     empire-standby status  --source RAILWAY_URLS --target NEON_URLS
-    empire-standby switch  --source RAILWAY_URLS --target NEON_URLS [--source-is-down]
+    empire-standby switch  --source RAILWAY_URLS --target NEON_URLS
+                           [--source-is-down --services-are-stopped]
 
 ``--source`` and ``--target`` name environment variables, filled by the secret
 store. Each holds one database as JSON, ``{"<role>": "<connection URL>"}``; the
@@ -103,6 +104,9 @@ def connect(cluster: AnyCluster, **kwargs: Any) -> psycopg.Connection[Any]:
     conn = cluster.connect(role, **kwargs)
     # Text forms must be equal on both sides; a standby is read-only by default, this session is not.
     conn.execute("SET TIME ZONE 'UTC'")
+    conn.execute("SET DateStyle = 'ISO, YMD'")
+    conn.execute("SET IntervalStyle = 'postgres'")
+    conn.execute("SET bytea_output = 'hex'")
     conn.execute("SET extra_float_digits = 1")
     conn.execute("SET search_path = pg_catalog")
     conn.execute("SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE")
@@ -149,13 +153,21 @@ def fingerprint(conn: psycopg.Connection[Any], table: Table) -> tuple[int, str]:
     return row[0], row[1]
 
 
-def sequences(conn: psycopg.Connection[Any]) -> dict[tuple[str, str], int | None]:
-    return {
-        (s, n): v
-        for s, n, v in conn.execute(
-            "SELECT schemaname, sequencename, last_value FROM pg_sequences ORDER BY 1, 2"
-        ).fetchall()
-    }
+def sequences(conn: psycopg.Connection[Any]) -> dict[tuple[str, str], int]:
+    """The value each sequence gives next."""
+    found = {}
+    for schema, name, step in conn.execute(
+        "SELECT schemaname, sequencename, increment_by FROM pg_sequences ORDER BY 1, 2"
+    ).fetchall():
+        row = _run(
+            conn,
+            sql.SQL("SELECT last_value, is_called FROM {}").format(
+                sql.Identifier(schema, name)
+            ),
+        ).fetchone()
+        assert row is not None
+        found[schema, name] = row[0] + (step if row[1] else 0)
+    return found
 
 
 def migrations(conn: psycopg.Connection[Any]) -> set[tuple[str, str]]:
@@ -330,12 +342,12 @@ def copy_rows(
         counts[table.label] = fingerprint(target, table)[0]
 
     for (schema, name), value in sequences(source).items():
-        # A sequence nobody used yet has no last value: start it again from its first one.
-        target.execute(
-            "SELECT setval(format('%%I.%%I', %s::text, %s::text)::regclass,"
-            " coalesce(%s::bigint, (SELECT start_value FROM pg_sequences"
-            " WHERE schemaname = %s AND sequencename = %s)), %s)",
-            (schema, name, value, schema, name, value is not None),
+        # Unlike setval, a restart is undone with the rest of the transaction.
+        _run(
+            target,
+            sql.SQL("ALTER SEQUENCE {} RESTART WITH {}").format(
+                sql.Identifier(schema, name), sql.Literal(value)
+            ),
         )
     for schema, name, key, definition in keys:
         _run(
@@ -411,58 +423,139 @@ def compare(source: AnyCluster, target: AnyCluster) -> list[str]:
             for t in ours
             if theirs.get(t.label) != t or fingerprint(src, t) != fingerprint(dst, t)
         ]
+        differ += sorted(set(theirs) - {t.label for t in ours})
         if sequences(src) != sequences(dst):
             differ.append("sequences")
         return differ
 
 
+# The server or our own settings answered, so this is no proof that the database is down.
+NOT_DOWN = (
+    "authentication failed",
+    "pg_hba.conf",
+    "does not exist",
+    "no password supplied",
+    "certificate",
+    "could not translate host name",
+    "failed to resolve host",
+    "too many",
+    "remaining connection slots",
+)
+
+
+def _nobody_leads(source: AnyCluster) -> int:
+    """Refuse unless the source is out of reach or a standby itself; its epoch, 0 when out of reach.
+
+    Every role is tried: an old key of one of them does not mean the others cannot write."""
+    roles = list(source.urls) if isinstance(source, HostedCluster) else [ADMIN]
+    for role in roles:
+        try:
+            source.connect(role, connect_timeout=15).close()
+        except psycopg.OperationalError as error:
+            if any(words in str(error).lower() for words in NOT_DOWN):
+                raise StandbyError(
+                    f"refused: the source turned {role} away, which does not show that it is down"
+                ) from None
+        else:
+            try:
+                with connect(source) as src:
+                    old, epoch = read_role(src)
+            except psycopg.OperationalError:
+                old, epoch = "unknown", 0  # one role gets in, so it is up
+            if old == "standby":
+                return epoch
+            raise StandbyError(
+                "the source answers: switch without --source-is-down, or two databases take writes"
+            )
+    return 0
+
+
+def _settle(source: AnyCluster, target: AnyCluster, epoch: int) -> bool:
+    """After a switch broke off: did the target take over? If it did not, the source takes writes again.
+
+    Asked on new connections, since a broken one is a usual reason to be here."""
+    try:
+        with connect(target) as dst:
+            _lock(
+                dst
+            )  # free only when the broken session, and any commit it was in, has ended
+            if read_role(dst) == ("primary", epoch + 1):
+                return True
+            # Still holding the lock, so nothing can promote the target meanwhile.
+            with connect(source) as src:
+                write_role(src, "primary", epoch)
+    except (psycopg.Error, StandbyError):
+        raise StandbyError(
+            "the switch broke off and it is not known which database leads: both may refuse writes;"
+            " see `status` and the runbook"
+        ) from None
+    return False
+
+
 def switch(
-    source: AnyCluster, target: AnyCluster, *, source_is_down: bool = False
+    source: AnyCluster,
+    target: AnyCluster,
+    *,
+    source_is_down: bool = False,
+    services_are_stopped: bool = False,
 ) -> dict:
     """Let the standby take over. With ``source_is_down`` the last copy is all there is."""
     started = time.monotonic()
-    with connect(target) as dst:
+    if source_is_down:
+        if not services_are_stopped:
+            raise StandbyError(
+                "refused: from here nobody can see whether a service still reaches the source; stop the"
+                " services that write to it, then add --services-are-stopped"
+            )
+        old_epoch = _nobody_leads(source)
+        with connect(target) as dst:
+            _lock(dst)
+            role, epoch = read_role(dst)
+            if role != "standby":
+                raise StandbyError(f"refused: the target is {role}, not a standby")
+            epoch = max(epoch, old_epoch) + 1
+            write_role(dst, "primary", epoch)
+            dst.commit()
+        return {
+            "epoch": epoch,
+            "last_copy_only": True,
+            "seconds": round(time.monotonic() - started, 1),
+        }
+    ended, counts = 0, {}
+    dst = connect(target)
+    src = None
+    begun = False
+    try:
         _lock(dst)
         role, epoch = read_role(dst)
         if role != "standby":
             raise StandbyError(f"refused: the target is {role}, not a standby")
-        if source_is_down:
-            try:
-                connect(source).close()
-            except psycopg.OperationalError:
-                pass
-            else:
-                raise StandbyError(
-                    "the source answers: switch without --source-is-down, or two databases take writes"
-                )
-            write_role(dst, "primary", epoch + 1)
-            dst.commit()
-            return {
-                "epoch": epoch + 1,
-                "last_copy_only": True,
-                "seconds": round(time.monotonic() - started, 1),
-            }
-        with connect(source) as src:
-            if _same_database(src, dst):
-                raise StandbyError("source and target are the same database")
-            old, old_epoch = read_role(src)
-            if old != "primary" or epoch > old_epoch:
-                raise StandbyError(f"refused: the source is {old} (epoch {old_epoch})")
-            # First no more writes on the old primary, then the last rows, then writes on the new one.
-            write_role(src, "standby", old_epoch)
-            src.commit()
-            try:
-                ended = end_other_sessions(src)
-                src.commit()
-                counts = copy_rows(src, dst)
-                write_role(dst, "primary", old_epoch + 1)
-                dst.commit()
-            except BaseException:
-                dst.rollback()
-                src.rollback()
-                write_role(src, "primary", old_epoch)
-                src.commit()
-                raise
+        src = connect(source)
+        if _same_database(src, dst):
+            raise StandbyError("source and target are the same database")
+        old, old_epoch = read_role(src)
+        if old != "primary" or epoch > old_epoch:
+            raise StandbyError(f"refused: the source is {old} (epoch {old_epoch})")
+        # First no more writes on the old primary, then the last rows, then writes on the new one.
+        # The old one already gets the new epoch, so if it must take over again it counts on from there.
+        begun = True
+        write_role(src, "standby", old_epoch + 1)
+        src.commit()
+        ended = end_other_sessions(src)
+        src.commit()
+        counts = copy_rows(src, dst)
+        write_role(dst, "primary", old_epoch + 1)
+        dst.commit()
+    except BaseException:
+        for conn in (dst, src):
+            if conn is not None:
+                conn.close()
+        if not begun or not _settle(source, target, old_epoch):
+            raise
+    finally:
+        for conn in (dst, src):
+            if conn is not None:
+                conn.close()
     return {
         "epoch": old_epoch + 1,
         "last_copy_only": False,
@@ -567,6 +660,11 @@ def main(argv: list[str] | None = None) -> int:
             command.add_argument("--first", action="store_true")
         if name == "switch":
             command.add_argument("--source-is-down", action="store_true")
+            command.add_argument(
+                "--services-are-stopped",
+                action="store_true",
+                help="you made sure that no service can still write to the source",
+            )
     args = parser.parse_args(argv)
 
     try:
@@ -577,12 +675,16 @@ def main(argv: list[str] | None = None) -> int:
             key = os.environ.get(name or "", "")
             if not key:
                 raise StandbyError(f"{name or '--admin-env'} is not set")
+            # Find out that the file cannot be written before any password changes, not after.
+            waiting = args.out.with_name(args.out.name + ".new")
+            write_private_file(waiting, "")
             made = (
                 provision_neon(Neon(key), args.neon_project, args.region)
                 if args.neon_project
                 else provision_server(args.host, args.port, key)
             )
-            write_private_file(args.out, json.dumps(made.urls))
+            write_private_file(waiting, json.dumps(made.urls))
+            os.replace(waiting, args.out)
             print(json.dumps({"provisioned": True}))
             return 0
         source, target = from_variable(args.source), from_variable(args.target)
@@ -590,7 +692,14 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(copy(source, target, first=args.first)))
         elif args.command == "switch":
             print(
-                json.dumps(switch(source, target, source_is_down=args.source_is_down))
+                json.dumps(
+                    switch(
+                        source,
+                        target,
+                        source_is_down=args.source_is_down,
+                        services_are_stopped=args.services_are_stopped,
+                    )
+                )
             )
         elif args.command == "rejoin":
             rejoin(source, target)
@@ -609,6 +718,9 @@ def main(argv: list[str] | None = None) -> int:
             return 1 if differ else 0
     except (StandbyError, NeonError) as error:
         print(f"error: {error}", file=sys.stderr)
+        return 1
+    except OSError as error:
+        print(f"error: {type(error).__name__}", file=sys.stderr)
         return 1
     except psycopg.Error as error:
         # Never the server's text: it can quote a row or a connection string.

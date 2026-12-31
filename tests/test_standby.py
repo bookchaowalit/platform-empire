@@ -16,6 +16,7 @@ from empire_platform.neon import RUNTIME_ROLES
 from empire_platform.standby import StandbyError
 
 Pair = tuple[HostedCluster, HostedCluster]
+DOWN = {"source_is_down": True, "services_are_stopped": True}
 
 
 @pytest.fixture(scope="module")
@@ -117,6 +118,8 @@ def test_switch_there_and_back_loses_nothing(pair: Pair) -> None:
     session = one.connect("platform_api", autocommit=True)
     result = standby.switch(one, two)
     assert result["epoch"] == 2
+    with one.connect("admin") as conn:
+        assert standby.read_role(conn) == ("standby", 2)
     assert result["ended_sessions"] == 1
     with pytest.raises(psycopg.OperationalError):
         session.execute("SELECT 1")
@@ -173,11 +176,13 @@ def test_primary_down_then_back(pair: Pair, server: Cluster) -> None:
     one, two = pair
     add(one, "alpha")
     standby.copy(one, two, first=True)
-    with pytest.raises(StandbyError, match="answers"):
+    with pytest.raises(StandbyError, match="services"):
         standby.switch(one, two, source_is_down=True)
+    with pytest.raises(StandbyError, match="answers"):
+        standby.switch(one, two, **DOWN)
     add(one, "lost-row")
     gone = HostedCluster({"admin": "postgresql:///one?host=/nowhere&user=postgres"})
-    assert standby.switch(gone, two, source_is_down=True)["last_copy_only"]
+    assert standby.switch(gone, two, **DOWN)["last_copy_only"]
     add(two, "written-on-two")
     # The old primary came back and still thinks it leads: neither may overwrite the other.
     with pytest.raises(StandbyError, match="refused"):
@@ -235,3 +240,168 @@ def test_provision_writes_an_owner_only_file(
     assert out.stat().st_mode & 0o077 == 0
     assert standby.main([*command, "--neon-project", "both"]) == 1
     assert "made-up" not in capsys.readouterr().out
+
+
+def role_of(cluster: HostedCluster) -> tuple[str, int]:
+    with cluster.connect("admin") as conn:
+        return standby.read_role(conn)
+
+
+def test_a_refused_login_is_not_an_outage(pair: Pair) -> None:
+    one, two = pair
+    standby.copy(one, two, first=True)
+    wrong = "postgresql:///one?host=/nowhere&user=postgres"
+    # The admin cannot get in, a service still can.
+    with pytest.raises(StandbyError, match="answers"):
+        standby.switch(HostedCluster({**one.urls, "admin": wrong}), two, **DOWN)
+    stranger = one.urls["admin"].replace("user=postgres", "user=nobody_here")
+    with pytest.raises(StandbyError, match="turned"):
+        standby.switch(HostedCluster({"admin": stranger}), two, **DOWN)
+    assert role_of(two)[0] == "standby"
+
+
+def test_target_lost_before_promotion_gives_the_source_back(
+    pair: Pair, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    one, two = pair
+    standby.copy(one, two, first=True)
+
+    def cut(_source, target):
+        target.close()
+        raise psycopg.OperationalError("gone")
+
+    monkeypatch.setattr(standby, "copy_rows", cut)
+    with pytest.raises(psycopg.OperationalError):
+        standby.switch(one, two)
+    assert (role_of(one), role_of(two)) == (("primary", 1), ("standby", 1))
+    add(one, "still-works")
+
+
+def test_a_promotion_that_was_kept_counts_although_the_answer_was_lost(
+    pair: Pair, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    one, two = pair
+    standby.copy(one, two, first=True)
+    write = standby.write_role
+
+    def kept_then_cut(conn, role, epoch):
+        write(conn, role, epoch)
+        if role == "primary":
+            conn.commit()
+            conn.close()
+
+    monkeypatch.setattr(standby, "write_role", kept_then_cut)
+    assert standby.switch(one, two)["epoch"] == 2
+    assert (role_of(one), role_of(two)) == (("standby", 2), ("primary", 2))
+
+
+def test_unknown_outcome_leaves_the_source_closed(
+    pair: Pair, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    one, two = pair
+    standby.copy(one, two, first=True)
+    connect, broken = standby.connect, []
+
+    def cut(_source, target):
+        target.close()
+        broken.append(True)
+        raise psycopg.OperationalError("gone")
+
+    def gone(cluster, **kwargs):
+        if broken and cluster is two:
+            raise psycopg.OperationalError("gone")
+        return connect(cluster, **kwargs)
+
+    monkeypatch.setattr(standby, "copy_rows", cut)
+    monkeypatch.setattr(standby, "connect", gone)
+    with pytest.raises(StandbyError, match="not known"):
+        standby.switch(one, two)
+    assert (role_of(one)[0], role_of(two)[0]) == ("standby", "standby")
+    # Nobody leads: the one with the newest rows is let back in.
+    monkeypatch.undo()
+    standby.switch(two, one, **DOWN)
+    add(one, "leads-again")
+    standby.copy(one, two)
+
+
+def test_emergency_failback_after_a_planned_switch_can_rejoin(pair: Pair) -> None:
+    one, two = pair
+    standby.copy(one, two, first=True)
+    standby.switch(one, two)
+    gone = HostedCluster({"admin": "postgresql:///two?host=/nowhere&user=postgres"})
+    assert standby.switch(gone, one, **DOWN)["epoch"] == 3
+    standby.rejoin(one, two)
+    standby.copy(one, two)
+
+
+def test_dates_survive_different_date_styles(pair: Pair) -> None:
+    one, two = pair
+    for cluster, style in ((one, "SQL, MDY"), (two, "SQL, DMY")):
+        with cluster.connect("admin", autocommit=True) as conn:
+            conn.execute("CREATE TABLE public.days (id int PRIMARY KEY, day date)")
+            conn.execute(f"ALTER DATABASE {conn.info.dbname} SET DateStyle = '{style}'")
+    with one.connect("admin") as conn:
+        conn.execute("INSERT INTO public.days VALUES (1, DATE '2026-02-03')")
+    standby.copy(one, two, first=True)
+    with two.connect("admin") as conn:
+        row = conn.execute("SELECT day = DATE '2026-02-03' FROM public.days").fetchone()
+    assert row == (True,)
+
+
+def test_a_standby_takes_migrations(pair: Pair) -> None:
+    one, two = pair
+    standby.copy(one, two, first=True)
+    with two.connect("admin") as conn:
+        conn.execute("SET TRANSACTION READ WRITE")
+        conn.execute("DROP TABLE platform.identity_service_clients")
+        conn.execute(
+            "DELETE FROM public.schema_migrations WHERE name LIKE '%0014%identity%'"
+        )
+    assert len(migrate(two)) == 1
+
+
+def test_compare_names_a_table_only_the_target_has(pair: Pair) -> None:
+    one, two = pair
+    standby.copy(one, two, first=True)
+    with two.connect("admin") as conn:
+        conn.execute("SET TRANSACTION READ WRITE")
+        conn.execute("CREATE TABLE public.extra (id int)")
+    assert standby.compare(one, two) == ["public.extra"]
+
+
+def test_sequences_go_along_and_come_back_with_a_failed_copy(
+    pair: Pair, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    one, two = pair
+    for cluster in pair:
+        with cluster.connect("admin") as conn:
+            conn.execute("CREATE SEQUENCE public.used INCREMENT 5")
+            conn.execute("CREATE SEQUENCE public.fresh START 7")
+    with one.connect("admin") as conn:
+        conn.execute("SELECT nextval('public.used'), nextval('public.used')")
+    standby.copy(one, two, first=True)
+    assert standby.compare(one, two) == []
+    with two.connect("admin") as conn:
+        assert standby.sequences(conn) == {
+            ("public", "fresh"): 7,
+            ("public", "used"): 11,
+        }
+    with one.connect("admin") as conn:
+        conn.execute("SELECT nextval('public.used')")
+    monkeypatch.setattr(standby, "write_role", lambda *_: 1 / 0)
+    with pytest.raises(ZeroDivisionError):
+        standby.copy(one, two)
+    with two.connect("admin") as conn:
+        assert standby.sequences(conn)["public", "used"] == 11
+
+
+def test_provision_checks_the_file_before_any_password_changes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    called = []
+    monkeypatch.setattr(standby, "provision_server", lambda *_: called.append(1))
+    monkeypatch.setenv("MADE_UP", "made-up")
+    out = str(tmp_path / "missing" / "urls.json")
+    command = ["provision", "--host", "db.test", "--admin-env", "MADE_UP"]
+    assert standby.main([*command, "--out", out]) == 1
+    assert called == []

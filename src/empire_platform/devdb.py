@@ -256,6 +256,9 @@ def migrate(cluster: AnyCluster, dbname: str = DATABASE) -> list[str]:
     """Apply pending migrations as empire_migrator; refuse edited ones."""
     applied: list[str] = []
     with cluster.connect("empire_migrator", dbname) as conn:
+        # A standby is read-only by default (standby.py), and gets its migrations like the primary.
+        conn.execute("SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE")
+        conn.commit()
         conn.execute(
             "CREATE TABLE IF NOT EXISTS public.schema_migrations ("
             " name text PRIMARY KEY, sha256 text NOT NULL, applied_at timestamptz NOT NULL DEFAULT now())"
