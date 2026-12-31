@@ -6,6 +6,7 @@ import json
 import os
 import random
 import uuid
+from typing import Any
 
 from locust import HttpUser, events, task  # type: ignore[import-not-found]
 
@@ -19,13 +20,22 @@ class Caller(HttpUser):
         self.mine: list[str] = []
         self.create()
 
+    def call(self, method: str, path: str, expected: int, **options: Any) -> Any:
+        """Locust counts every 2xx as a success; here only ``expected`` is one."""
+        with self.client.request(
+            method, path, catch_response=True, **options
+        ) as answer:
+            if answer.status_code != expected:
+                answer.failure(f"answered {answer.status_code}, not {expected}")
+        return answer
+
     @task(3)
     def create(self) -> None:
         retry_id = str(uuid.uuid4())
         body = {"title": f"load {retry_id}", "due_date": "2026-12-31"}
         headers = {"Idempotency-Key": retry_id}
-        made = self.client.post(
-            "/v1/tasks", json=body, headers=headers, name="write create"
+        made = self.call(
+            "POST", "/v1/tasks", 201, json=body, headers=headers, name="write create"
         )
         if made.status_code != 201:
             return
@@ -44,18 +54,21 @@ class Caller(HttpUser):
 
     @task(5)
     def read_list(self) -> None:
-        self.client.get("/v1/tasks?limit=20&order=-number", name="read list")
+        self.call("GET", "/v1/tasks?limit=20&order=-number", 200, name="read list")
 
     @task(5)
     def read_one(self) -> None:
         if self.mine:
-            self.client.get(f"/v1/tasks/{random.choice(self.mine)}", name="read one")
+            path = f"/v1/tasks/{random.choice(self.mine)}"
+            self.call("GET", path, 200, name="read one")
 
     @task(2)
     def change(self) -> None:
         if self.mine:
-            self.client.patch(
+            self.call(
+                "PATCH",
                 f"/v1/tasks/{random.choice(self.mine)}",
+                200,
                 json={"priority": random.randint(1, 5)},
                 name="write change",
             )
@@ -65,7 +78,8 @@ class Caller(HttpUser):
         if len(self.mine) < 2:
             return
         task_id = self.mine.pop(random.randrange(len(self.mine)))
-        done = self.client.post(f"/v1/tasks/{task_id}/complete", name="write complete")
+        path = f"/v1/tasks/{task_id}/complete"
+        done = self.call("POST", path, 200, name="write complete")
         if done.status_code != 200:
             return
         told["completed"] += 1

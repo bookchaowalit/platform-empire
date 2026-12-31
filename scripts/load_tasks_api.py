@@ -26,6 +26,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tests"))
 
+import uvicorn  # noqa: E402
 from conftest import create_workspace, local_test_cluster  # noqa: E402
 
 from empire_platform.devdb import bootstrap, migrate  # noqa: E402
@@ -37,6 +38,7 @@ LOCUST = "locust==2.49.0"
 # for every request, as in production.
 P95_MS = {"read": 500, "write": 1000}
 MIN_PER_SECOND = 20
+START_SECONDS = 30
 ISSUER = "empire-load"
 
 
@@ -46,13 +48,26 @@ def free_port() -> int:
         return s.getsockname()[1]
 
 
+def wait_until_started(
+    server: uvicorn.Server, thread: threading.Thread, seconds: float = START_SECONDS
+) -> None:
+    """End the run when the server stops early (its port was taken) or hangs."""
+    deadline = time.monotonic() + seconds
+    while not server.started:
+        if not thread.is_alive():
+            raise SystemExit("LOAD FAILED: the API server stopped while starting")
+        if time.monotonic() >= deadline:
+            server.should_exit = True
+            raise SystemExit(f"LOAD FAILED: the API did not start in {seconds} s")
+        time.sleep(0.05)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Load and soak the Tasks API locally.")
     parser.add_argument("--users", type=int, default=20)
     parser.add_argument("--seconds", type=int, default=120)
     args = parser.parse_args()
 
-    import uvicorn
     from tasks_api.app import create_app
     from tasks_api.auth import TokenVerifier
 
@@ -76,8 +91,7 @@ def main() -> int:
         )
         thread = threading.Thread(target=server.run, daemon=True)
         thread.start()
-        while not server.started:
-            time.sleep(0.05)
+        wait_until_started(server, thread)
         out, tally = Path(tmp) / "stats", Path(tmp) / "tally.json"
         command = [uvx, "--from", LOCUST, "locust", "--headless", "--only-summary"]
         command += ["-f", str(ROOT / "scripts" / "load_tasks_api_users.py")]
@@ -135,7 +149,7 @@ def main() -> int:
             problems.append(f"{name}: p95 {p95} ms, limit {limit} ms")
     if not told["created"] or rows[:2] != (told["created"], told["created"]):
         problems.append(f"told {told['created']} created, found {rows[:2]}")
-    if rows[2] != told["completed"]:
+    if not told["completed"] or rows[2] != told["completed"]:
         problems.append(f"told {told['completed']} completed, found {rows[2]}")
     if left[0]:
         problems.append(f"{left[0]} database connections left open")

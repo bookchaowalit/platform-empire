@@ -167,14 +167,17 @@ def preview_due_dates(
     step = recurrence_step(parent.get("recurrence_rule"))
     if step is None:
         return []
+    # With no date to count from, the first one is due at ``until``, unless the
+    # interval is too long for there ever to be a next one.
+    undated = until if _after(until, step) else None
     if existing:
         occurrence, due, completed = existing[-1]
         anchor = _day(due) or _day(completed) or _day(parent.get("due_date"))
-        next_due = _after(anchor, step) if anchor else until
+        next_due = _after(anchor, step) if anchor else undated
     else:
         occurrence = 0
         parent_due = _day(parent.get("due_date"))
-        next_due = _after(parent_due, step) if parent_due else until
+        next_due = _after(parent_due, step) if parent_due else undated
     out: list[tuple[int, date]] = []
     while next_due is not None and next_due <= until and len(out) < MAX_PREVIEW:
         occurrence += 1
