@@ -141,7 +141,7 @@ def recurrence_step(rule: str | None) -> timedelta | None:
         if match:
             try:
                 step = timedelta(days=int(match.group(1)) * days)
-            except OverflowError:
+            except (OverflowError, ValueError):  # ValueError: thousands of digits
                 return None
             return (
                 step if step > timedelta(0) else None
@@ -153,6 +153,13 @@ def _day(value: Any) -> date | None:
     return date.fromisoformat(str(value)[:10]) if value not in (None, "") else None
 
 
+def _after(day: date, step: timedelta) -> date | None:
+    try:
+        return day + step
+    except OverflowError:  # past the last date there is
+        return None
+
+
 def preview_due_dates(
     parent: dict[str, Any], existing: Sequence[Sequence[Any]], until: date
 ) -> list[tuple[int, date]]:
@@ -160,22 +167,22 @@ def preview_due_dates(
     step = recurrence_step(parent.get("recurrence_rule"))
     if step is None:
         return []
+    # With no date to count from, the first one is due at ``until``, unless the
+    # interval is too long for there ever to be a next one.
+    undated = until if _after(until, step) else None
     if existing:
         occurrence, due, completed = existing[-1]
         anchor = _day(due) or _day(completed) or _day(parent.get("due_date"))
-        next_due = anchor + step if anchor else until
+        next_due = _after(anchor, step) if anchor else undated
     else:
         occurrence = 0
         parent_due = _day(parent.get("due_date"))
-        next_due = parent_due + step if parent_due else until
+        next_due = _after(parent_due, step) if parent_due else undated
     out: list[tuple[int, date]] = []
-    while next_due <= until and len(out) < MAX_PREVIEW:
+    while next_due is not None and next_due <= until and len(out) < MAX_PREVIEW:
         occurrence += 1
         out.append((occurrence, next_due))
-        try:
-            next_due += step
-        except OverflowError:
-            break
+        next_due = _after(next_due, step)
     return out
 
 

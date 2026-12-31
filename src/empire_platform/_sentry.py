@@ -108,11 +108,16 @@ def init_sentry() -> None:
     )
 
 
-def capture(exc: BaseException) -> None:
-    """Report an exception a cron/CLI handler catches and turns into an exit code."""
+def capture(exc: BaseException, *, wait: bool = True) -> None:
+    """Report an exception a handler catches and turns into an exit code or an answer.
+
+    ``wait``: a cron or CLI is about to exit, so it waits for the report to leave. A request
+    handler does not: the SDK sends it from its own thread.
+    """
     if not os.environ.get("SENTRY_DSN", "").strip():
         return
     import sentry_sdk
 
     sentry_sdk.capture_exception(exc)
-    sentry_sdk.flush(5)
+    if wait:
+        sentry_sdk.flush(5)

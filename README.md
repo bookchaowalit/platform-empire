@@ -39,6 +39,23 @@ Run the optional TaskStore HTTP contract tests with a local `platform-ops-cli` c
 SOLO_OPS_ROOT=/path/to/platform-ops-cli .venv/bin/python -m pytest -q tests/test_task_store_contract.py
 ```
 
+### Deeper tests
+
+Property (Hypothesis, derandomized), fault and upgrade tests run with the other tests
+(`tests/test_properties.py`, `test_faults.py`, `test_upgrade.py`). Two more are run by hand:
+
+```bash
+.venv/bin/python scripts/load_tasks_api.py   # 2 minutes of load on a throwaway database; fails past its limits
+python3 scripts/mutation.py                  # mutation testing of the money and token code
+```
+
+### When the Tasks API answers 503
+
+`{"detail": {"error": "unavailable"}}` means the database could not be reached or refused. On a
+write the change **may or may not have been saved**, because a connection can be lost after the
+commit; the answer says so. Send a create again with the same `Idempotency-Key`: it returns the
+task that was saved (200) or makes it once (201). Without a key, read before sending again.
+
 ### Tasks API probes
 
 `GET /health` reports process liveness. `GET /readyz` reports whether the Tasks
@@ -57,6 +74,22 @@ Use a staging database with the deployment's runtime role to verify the
 probe during cold start and schema changes before switching the Railway
 deployment check to `/readyz`. Use a separate authenticated smoke to verify
 authorization and a separate heartbeat to monitor the publisher.
+
+### Decision queue
+
+`GET /v1/decision-queue` (permission `tasks.task:read`) lists in one place what waits for a
+person, read from the existing rows: role suggestions to review (`role-review`) and tasks with
+status `blocked` (`blocked-task`). Each item has a stable `id` (`<kind>:<row id>`), the linked
+task, `requested_action`, `status` (`pending` or `decided`), `reason` and `evidence_ref`.
+Filters: `status` (`pending` by default; `decided` or `all` for the history of role reviews),
+`kind`, `task` (number), `include_archived`, `offset`, `limit`. It is read only: it grants
+nothing and performs none of the requested actions. Every role review decision stays in the
+history as its own item (`role-review:<suggestion id>@<event id>`), also after the suggestion is
+reopened or withdrawn, and after its task is deleted. An item shows its task as it is now, or as
+it last was when the task is deleted. A review decided before these events were written is
+`role-review:<suggestion id>@0`; it gets its event when its suggestion next changes or goes and
+keeps that identifier. A blocked task keeps no history here; it leaves the queue when its status
+changes.
 
 ### Reading tasks by number
 
@@ -114,6 +147,12 @@ owner down-scoped to `issues`, `contents` and `metadata` read (`src/empire_platf
 Host, schedule and setup: [runbook](docs/runbooks/backlog-sync.md)
 and architecture-docs ADR-0006.
 
+## Linear mirror
+
+`empire-linear-mirror intake|mirror [--apply]` (`src/empire_platform/linear_mirror.py`): the Tasks
+API owns every task and Linear only shows a copy. Run by hand, a dry run without `--apply`.
+Setup, drift and undo: [runbook](docs/runbooks/linear-mirror.md).
+
 ## Stripe reconcile
 
 `empire-stripe-reconcile [--dry-run]` (`src/empire_platform/stripe_reconcile.py`) finishes the
@@ -142,6 +181,7 @@ ledger rows `cash_reconciled`. It runs daily as the `stripe-reconciler` automati
 | `services/mcp/empire_mcp/` | MCP tools `tasks.*`, `catalog.*` (read only) and `graph.*` that call the APIs with the caller's token and reject unknown arguments; `hosted.py` serves them over Streamable HTTP behind Clerk OAuth with a subject allowlist (`docs/runbooks/remote-mcp.md`) |
 | `docs/runbooks/recovery.md`, `tests/test_recovery_rehearsal.py` | isolated PostgreSQL recovery, synthetic dump/restore acceptance and hosted recovery gates |
 | `docs/runbooks/database-hours.md` | the free database is running out of compute hours: find what keeps it awake, bring the use down, what to do when it has stopped |
+| `docs/runbooks/database-standby.md` | a second database: keep a checked copy, switch to it and back |
 | `docs/runbooks/tasks-cutover-and-rollback.md` | historical SQLite cutover/retirement and runtime configuration guidance |
 | `tests/` | isolation, RLS bypass, delegation, authorization conformance and TOCTOU, API, contract, writer parity, graph, MCP and recovery tests |
 

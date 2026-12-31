@@ -277,6 +277,24 @@ OFFERS_OWNER = (
     "offers.offer-listing:delete",
 )
 
+# platform-analysis-api, the shared repository of the BA/SA platform (2026-12-30). ``analysis.review:write``
+# approves: it stays with the owner and the owner's own web, never with an AI agent's token.
+ANALYSIS_OWNER = tuple(
+    f"analysis.{resource}:{action}"
+    for resource in (
+        "project",
+        "artifact",
+        "link",
+        "evidence",
+        "review",
+        "revision",
+        "baseline",
+        "share",
+        "ai-run",
+    )
+    for action in ("read", "write", "delete")
+)
+
 # Owner permissions per cell; `empire-cells grant` adds them to a workspace's owner role.
 CELL_OWNERS: dict[str, tuple[str, ...]] = {}
 
@@ -398,6 +416,7 @@ FINANCE_OWNERS: dict[str, tuple[str, ...]] = {
 CELL_OWNERS.update(FINANCE_OWNERS)
 CELL_OWNERS["radar"] = RADAR_OWNER
 CELL_OWNERS["offers"] = OFFERS_OWNER
+CELL_OWNERS["analysis"] = ANALYSIS_OWNER
 
 # Book Platform services (bookchaowalit-backend/platform-*, live 2026-10-29) check concrete
 # shared scopes such as ``messages:write``. platform-identity mints a shared scope only after

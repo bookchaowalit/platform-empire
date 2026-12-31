@@ -276,6 +276,7 @@
     {
       "id": "reporting-reader",
       "readers": [
+        "infra/scripts/cli/finance-os-cli.py",
         "infra/scripts/platform/monitor_health.py",
         "infra/scripts/sync/gmail_daily_digest.py",
         "infra/scripts/sync/task_email_digest.py",
@@ -295,12 +296,15 @@
         "infra/scripts/workflows/finance_local_readiness.py",
         "infra/scripts/workflows/personal_operating_review.py"
       ],
-      "does": "reads tasks and counts for briefings, diaries, digests, alerts, and status reports",
+      "does": "reads tasks, counts and the finance registry for briefings, diaries, digests, alerts, and status reports",
       "scopes": [
         "automation.automation-log:read",
         "automation.automation-rule:read",
         "automation.cron-job:read",
         "automation.workflow-pipeline:read",
+        "budgets.budget-plan:read",
+        "business-assets.asset:read",
+        "cash-flow.cashflow-plan:read",
         "decisions.decision:read",
         "goals.goal-context-link:read",
         "goals.goal-metric:read",
@@ -317,6 +321,7 @@
         "intake.source:read",
         "intake.x-post:read",
         "intake.x-sighting:read",
+        "liabilities.liability:read",
         "notifications.notification:read",
         "notifications.rule:read",
         "operating.cycle-goal-link:read",
@@ -332,6 +337,7 @@
         "projects.work-item-goal-task-link:read",
         "projects.work-item-task-link:read",
         "projects.work-item:read",
+        "reconciliations.reconciliation:read",
         "roles-skills.personal-role-context-link:read",
         "roles-skills.personal-role-goal-link:read",
         "roles-skills.personal-role-project-link:read",
@@ -344,7 +350,10 @@
         "roles-skills.role-skill-link:read",
         "roles-skills.skill-category:read",
         "roles-skills.skill:read",
-        "tasks.task:read"
+        "subscriptions.subscription:read",
+        "tasks.task:read",
+        "tax.tax-item:read",
+        "transactions.transaction:read"
       ]
     },
     {
@@ -646,8 +655,21 @@
         "infra/scripts/utils/update-skills.ts",
         "infra/scripts/workflows/finance_historical_recovery.py"
       ],
-      "does": "the owner's human CLIs (tasks add/done/update/list, decision review completion); read, create, update, and complete tasks; no archive, link, assignment, or delete",
+      "does": "the owner's human CLIs (tasks add/done/update/list, decision review completion); read, create, update, and complete tasks; no archive, link, assignment, or delete; imports the architecture catalog and syncs task, pull request and test evidence to the analysis cell",
       "scopes": [
+        "analysis.ai-run:read",
+        "analysis.artifact:read",
+        "analysis.artifact:write",
+        "analysis.baseline:read",
+        "analysis.evidence:read",
+        "analysis.evidence:write",
+        "analysis.link:read",
+        "analysis.link:write",
+        "analysis.project:read",
+        "analysis.project:write",
+        "analysis.review:read",
+        "analysis.revision:read",
+        "analysis.share:read",
         "decisions.decision:approve",
         "decisions.decision:delete",
         "decisions.decision:read",
@@ -966,8 +988,28 @@
       "writers": [
         "bookchaowalit/life-dashboard-web:lib/cells.ts"
       ],
-      "does": "solo-web server side (BFF): reads every cell for the owner pages (finance, content, time, health, diary, offers and opportunities cells read only); completes tasks, logs habit days and answers the questions of the decision desk (approve only, never writes a decision) on the owner's behalf; saves Security Lab quiz results to the learning cell (one challenge per chapter, one assignment per day)",
+      "does": "solo-web server side (BFF): reads every cell for the owner pages (finance, content, time, health, diary, offers and opportunities cells read only); completes tasks, logs habit days and answers the questions of the decision desk (approve only, never writes a decision) on the owner's behalf; saves Security Lab quiz results to the learning cell (one challenge per chapter, one assignment per day); runs the BA/SA workspaces on the analysis cell (writes, approves as the owner, client links) and creates tasks from requirements",
       "scopes": [
+        "analysis.ai-run:read",
+        "analysis.ai-run:write",
+        "analysis.artifact:delete",
+        "analysis.artifact:read",
+        "analysis.artifact:write",
+        "analysis.baseline:read",
+        "analysis.baseline:write",
+        "analysis.evidence:delete",
+        "analysis.evidence:read",
+        "analysis.evidence:write",
+        "analysis.link:delete",
+        "analysis.link:read",
+        "analysis.link:write",
+        "analysis.project:read",
+        "analysis.project:write",
+        "analysis.review:read",
+        "analysis.review:write",
+        "analysis.revision:read",
+        "analysis.share:read",
+        "analysis.share:write",
         "automation.automation-log:read",
         "automation.automation-rule:read",
         "automation.cron-job:read",
@@ -1045,6 +1087,7 @@
         "subscriptions.subscription:read",
         "tasks.status:write",
         "tasks.task:read",
+        "tasks.task:write",
         "tax.tax-item:read",
         "time.time-entry:read",
         "time.time-log:read",
@@ -1089,7 +1132,7 @@
       "writers": [
         "bookchaowalit/realestate-juristic-web:app/demo.py"
       ],
-      "does": "queues a show request from the Suanklang demo site (/contact) as a sales_lead notification for the owner",
+      "does": "queues a show or help request from the Suanklang demo and live sites (/contact) as a sales_lead notification for the owner",
       "scopes": [
         "notifications.notification:read",
         "notifications.notification:write"
@@ -1101,7 +1144,7 @@
         "each cell repository src/cellkit/mcp.py (<cell>-mcp)",
         "solo-habits, solo-decisions, solo-notifications mcp_server.py"
       ],
-      "does": "the owner's per-repository MCP servers (stdio, local): read and write the owner's records in every cell through each cell API; no delete, approve, archive, or graph publishing",
+      "does": "the owner's per-repository MCP servers (stdio, local): read and write the owner's records in every cell through each cell API; no delete, approve, archive, or graph publishing; drafts and links work in the analysis cell but never approves it",
       "scopes": [
         "accounts.account:read",
         "accounts.account:write",
@@ -1111,6 +1154,20 @@
         "accounts.identity:write",
         "accounts.mailbox:read",
         "accounts.mailbox:write",
+        "analysis.ai-run:read",
+        "analysis.ai-run:write",
+        "analysis.artifact:read",
+        "analysis.artifact:write",
+        "analysis.baseline:read",
+        "analysis.evidence:read",
+        "analysis.evidence:write",
+        "analysis.link:read",
+        "analysis.link:write",
+        "analysis.project:read",
+        "analysis.project:write",
+        "analysis.review:read",
+        "analysis.revision:read",
+        "analysis.share:read",
         "automation.automation-log:read",
         "automation.automation-log:write",
         "automation.automation-rule:read",

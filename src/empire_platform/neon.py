@@ -188,6 +188,14 @@ def ensure_runtime_roles(migrator_url: str, existing: dict[str, str]) -> dict[st
     """Create or re-key each runtime role as the migrator; returns role -> password."""
     passwords: dict[str, str] = {}
     with psycopg.connect(migrator_url, autocommit=True) as conn:
+        # A standby (standby.py) is read-only by default and gets new passwords too.
+        conn.execute("SET default_transaction_read_only = off")
+        row = conn.execute(
+            "SELECT rolsuper FROM pg_roles WHERE rolname = current_user"
+        ).fetchone()
+        # Only a superuser may name the SUPERUSER attribute in ALTER ROLE, and Neon gives nobody
+        # that. A role we created is NOSUPERUSER already, and ``verify`` checks it.
+        altered = "NOSUPERUSER " if row and row[0] else ""
         for role in RUNTIME_ROLES:
             known = existing.get(role)
             password = (
@@ -203,8 +211,13 @@ def ensure_runtime_roles(migrator_url: str, existing: dict[str, str]) -> dict[st
             # nosemgrep: python.sqlalchemy.security.sqlalchemy-execute-raw-query.sqlalchemy-execute-raw-query -- DDL is composed with psycopg sql.SQL/sql.Identifier/sql.Literal, which quote identifiers and literals
             conn.execute(
                 sql.SQL(
-                    "{} ROLE {} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS NOINHERIT PASSWORD {}"
-                ).format(sql.SQL(verb), sql.Identifier(role), sql.Literal(password))
+                    "{} ROLE {} LOGIN {}NOCREATEDB NOCREATEROLE NOBYPASSRLS NOINHERIT PASSWORD {}"
+                ).format(
+                    sql.SQL(verb),
+                    sql.Identifier(role),
+                    sql.SQL(altered if present else "NOSUPERUSER "),
+                    sql.Literal(password),
+                )
             )
             passwords[role] = password
         # nosemgrep: python.sqlalchemy.security.sqlalchemy-execute-raw-query.sqlalchemy-execute-raw-query -- DDL is composed with psycopg sql.SQL/sql.Identifier/sql.Literal, which quote identifiers and literals
@@ -227,9 +240,11 @@ def ensure_runtime_roles(migrator_url: str, existing: dict[str, str]) -> dict[st
         # nosemgrep: python.sqlalchemy.security.sqlalchemy-execute-raw-query.sqlalchemy-execute-raw-query -- DDL is composed with psycopg sql.SQL/sql.Identifier, which quote identifiers
         conn.execute(
             sql.SQL(
-                "{} ROLE {} NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS NOINHERIT"
+                "{} ROLE {} NOLOGIN {}NOCREATEDB NOCREATEROLE NOBYPASSRLS NOINHERIT"
             ).format(
-                sql.SQL("ALTER" if present else "CREATE"), sql.Identifier(TENANCY_OWNER)
+                sql.SQL("ALTER" if present else "CREATE"),
+                sql.Identifier(TENANCY_OWNER),
+                sql.SQL(altered if present else "NOSUPERUSER "),
             )
         )
         # nosemgrep: python.sqlalchemy.security.sqlalchemy-execute-raw-query.sqlalchemy-execute-raw-query -- DDL is composed with psycopg sql.SQL/sql.Identifier, which quote identifiers

@@ -91,7 +91,20 @@ modules:
     code:
     - src/empire_platform/devtoken.py::main
     - src/empire_platform/devtoken.py::mint
-    tests: []
+    tests:
+    - tests/test_devtoken.py::test_prints_one_token_for_the_given_identity_and_workspace
+    - tests/test_devtoken.py::test_lives_ten_minutes_unless_told_otherwise
+    - tests/test_devtoken.py::test_every_token_has_its_own_id
+    - tests/test_devtoken.py::test_carries_delegation_on_behalf_of_and_the_initiator
+    - tests/test_devtoken.py::test_the_api_refuses_a_delegation_without_obo_and_the_other_way_round
+    - tests/test_devtoken.py::test_the_command_has_no_ceiling_but_the_api_refuses_a_long_token_without_delegation
+    - tests/test_devtoken.py::test_a_delegated_token_may_outlive_an_hour_only_where_the_api_allows_it
+    - tests/test_devtoken.py::test_stops_without_a_sub_or_ws_or_with_a_value_it_cannot_read
+    - tests/test_devtoken.py::test_the_first_run_makes_a_key_pair_only_the_owner_can_read_and_later_runs_reuse_it
+    - tests/test_devtoken.py::test_the_private_key_is_never_readable_by_others_not_even_while_it_is_being_made
+    - tests/test_devtoken.py::test_no_key_is_printed_or_put_in_the_token
+    - tests/test_devtoken.py::test_every_cell_api_is_an_audience_but_not_the_crm_instances
+    - tests/test_devtoken.py::test_a_hosted_service_does_not_accept_this_issuer_or_this_key
     status: ใช้งานในโค้ด
   - id: FL-004
     name: สร้างคู่กุญแจเซ็น token ของจริง
@@ -497,7 +510,17 @@ modules:
     code:
     - src/empire_platform/cells.py::grant
     - src/empire_platform/cells.py::main
-    tests: []
+    tests:
+    - tests/test_cells_grant.py::test_adds_the_cell_permissions_the_owner_role_lacks_and_lists_them
+    - tests/test_cells_grant.py::test_the_owner_can_use_a_permission_only_after_it_is_granted
+    - tests/test_cells_grant.py::test_a_second_run_adds_nothing_and_does_not_double_the_rows
+    - tests/test_cells_grant.py::test_adds_only_what_is_missing_when_some_are_there
+    - tests/test_cells_grant.py::test_dry_run_says_what_it_would_add_and_changes_nothing
+    - tests/test_cells_grant.py::test_an_unknown_workspace_stops_with_code_2_and_writes_nothing
+    - tests/test_cells_grant.py::test_a_workspace_without_an_owner_role_stops_the_command
+    - tests/test_cells_grant.py::test_only_the_owner_role_of_the_named_workspace_changes
+    - tests/test_cells_grant.py::test_a_cell_that_does_not_exist_is_refused_before_the_database_is_touched
+    - tests/test_cells_grant.py::test_every_cell_can_be_granted_to_a_fresh_owner
     status: ใช้งานในโค้ด
   - id: FL-016
     name: เทียบคำตัดสินสิทธิ์กับ identity service (shadow)
@@ -555,7 +578,17 @@ modules:
     screens: []
     api: []
     code: []
-    tests: []
+    tests:
+    - tests/test_identity_incident.py::test_each_call_adds_one_to_todays_incident_count
+    - tests/test_identity_incident.py::test_it_leaves_other_days_and_other_outcomes_alone
+    - tests/test_identity_incident.py::test_the_day_is_the_utc_day_whatever_time_zone_the_session_uses
+    - tests/test_identity_incident.py::test_only_the_owner_can_record_it_no_service_role_may
+    - tests/test_identity_incident.py::test_a_service_role_cannot_change_the_count_by_hand_either
+    - tests/test_identity_incident.py::test_a_word_the_table_does_not_know_is_refused_and_nothing_is_written
+    - tests/test_identity_incident.py::test_the_row_holds_a_count_and_nothing_about_who_or_what
+    - tests/test_identity_incident.py::test_the_daily_check_sees_the_incident_and_the_gate_count_restarts
+    - tests/test_identity_incident.py::test_the_daily_check_warns_and_names_the_recorded_incident
+    - tests/test_identity_incident.py::test_without_an_incident_the_same_day_does_not_warn
     status: ใช้งานในโค้ด
 - id: M03
   name: Workspace และสมาชิก
@@ -2978,6 +3011,7 @@ modules:
     - เป็นขั้นตอนใน docs/runbooks/recovery.md ไม่มีคำสั่งในโค้ด
     - ยังไม่เคยยืนยันจริง
     - ห้ามกู้ทับ root branch ตาม runbook
+    - ขั้นตอนทำมือตาม runbook (docs/runbooks/recovery.md) ไม่มีโค้ดให้ทดสอบ จึงไม่นับเป็นช่องว่างของเทสต์ ซ้อมตาม runbook เมื่อถึงรอบ
     rules: []
     data: []
     screens: []
@@ -2998,6 +3032,7 @@ modules:
     - เครื่องมือล้ม → ToolFailed โดยไม่พิมพ์ connection string
     details:
     - เป็นเครื่องมือยุคย้ายจาก SQLite ไม่มีคำสั่ง CLI และ runbook ระบุว่าไม่รองรับการกู้ระบบจริง
+    - ผู้ดูแลเรียกทำมือจาก Python เป็นเครื่องมือยุคย้ายระบบที่ปิดไว้แล้ว (ต้องใช้ pg_dump/pg_restore กับฐานจริง) จึงไม่นับเป็นช่องว่างของเทสต์
     rules: []
     data: []
     screens: []
@@ -3030,7 +3065,22 @@ modules:
     api: []
     code:
     - src/empire_platform/cutover.py::set_writes
-    tests: []
+    tests:
+    - tests/test_tasks_write_switch.py::test_writes_are_on_by_default
+    - tests/test_tasks_write_switch.py::test_set_writes_turns_the_switch_off_and_on_and_the_api_role_sees_it
+    - tests/test_tasks_write_switch.py::test_setting_it_twice_is_harmless
+    - tests/test_tasks_write_switch.py::test_the_api_answers_503_writes_disabled_to_a_new_task_and_nothing_is_stored
+    - tests/test_tasks_write_switch.py::test_every_change_to_an_existing_task_is_refused_while_off
+    - tests/test_tasks_write_switch.py::test_reading_still_works_while_off
+    - tests/test_tasks_write_switch.py::test_switching_on_again_lets_the_same_request_through
+    - tests/test_tasks_write_switch.py::test_anything_but_the_exact_word_true_counts_as_off
+    - tests/test_tasks_write_switch.py::test_a_missing_switch_row_means_off_not_on
+    - tests/test_tasks_write_switch.py::test_only_the_migrator_can_flip_it_not_a_service_role
+    - tests/test_tasks_write_switch.py::test_the_api_role_can_read_the_switch_but_cannot_add_or_remove_rows
+    - tests/test_tasks_write_switch.py::test_switching_off_waits_for_a_write_that_is_already_under_way
+    - tests/test_tasks_write_switch.py::test_a_write_that_starts_after_the_switch_is_off_cannot_slip_in
+    - tests/test_tasks_write_switch.py::test_the_daily_check_warns_while_off_and_is_quiet_when_on
+    - tests/test_tasks_write_switch.py::test_every_change_route_of_the_tasks_api_goes_through_the_switch
     status: ใช้งานในโค้ด
   - id: FL-094
     name: ย้อนกลับไป SQLite
@@ -3047,6 +3097,7 @@ modules:
     details:
     - เลิกใช้แล้วหลัง cutover 2026-10-09
     - มีฟังก์ชัน freeze_sqlite, unfreeze_sqlite, export_to_sqlite เหลือในโค้ด
+    - ขั้นตอนทำมือของช่วงย้ายระบบที่เลิกใช้แล้ว (ต้องมี SQLite control plane ของจริง) จึงไม่นับเป็นช่องว่างของเทสต์
     rules: []
     data: []
     screens: []
@@ -3096,6 +3147,7 @@ modules:
     - ผล migration dry run เป็นค่าคงที่ในสคริปต์ (การ import ถูกถอดแล้ว)
     - ไฟล์ rehearsal.json มาจาก .runtime/readiness ที่ repo นี้ไม่ได้สร้างแล้ว
     - สแกนความลับเรียกผ่าน uvx
+    - 'ผู้ดูแลสั่งทำมือเพื่อทำชุดหลักฐานให้ผู้รีวิว: สคริปต์รันชุดเทสต์ทั้งหมดและสแกนความลับผ่านเครือข่าย (uvx) จึงไม่ทดสอบซ้ำในชุดเทสต์ ไม่นับเป็นช่องว่างของเทสต์'
     rules: []
     data: []
     screens: []
