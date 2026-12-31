@@ -24,6 +24,9 @@ The three services in the project platform-empire reach the Railway database ove
 outside through a TCP proxy on port 5432. When the proxy is made again it
 gets another address: run `provision` again and store the new URLs (this gives every role a new password, the
 backup login too). When it stops half-way, the passwords it may have set are in the `--out` file with `.new`.
+Every consumer then needs its new URL and a redeploy, those on the private network too: the variables
+`EMPIRE_DB_URL_*` of the three services, `IDENTITY_DATABASE_URL`, `BACKUP_URL_EMPIRE` and
+`EMPIRE_PG_RAILWAY_URLS` in the secret store. `provision` needs the SQL files: run it from a checkout.
 
 ## Refresh the standby
 
@@ -52,12 +55,13 @@ Going back is the same with the two names exchanged.
 
 ## Switch, the primary is down
 
-1. Make sure that no service can still write to the primary. That you cannot reach it does not show that they
-   cannot: stop the services, or see their own errors.
+1. Stop every service that writes to the primary (tasks-api, tasks-publisher, token-rotate, identity-api), and
+   start them again only after step 3. That you cannot reach it, or that they show errors now, does not count: the
+   private network can come back while the public proxy stays away.
 2. `empire-standby switch --source <primary> --target <standby> --source-is-down --services-are-stopped`. It
    refuses while the primary answers or turns a login away. What was written after the last copy is not in the
-   standby. See first how old that copy is: `systemctl --user status empire-standby-copy.service` on WSL. An hour
-   is the aim, not a promise.
+   standby. See first how old that copy is: `empire-standby status`, the standby's `at` is the time of its last
+   whole copy. An hour is the aim, not a promise.
 3. Point the services and the nightly backup at the new primary, as above.
 4. When the old primary answers again it still believes it leads. Look first at what it has that the new one does
    not (`compare`), then `empire-standby rejoin --source <new primary> --target <old primary>` and `copy`.

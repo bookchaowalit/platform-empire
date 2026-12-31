@@ -222,7 +222,11 @@ def test_command_line_prints_no_secret(
     where = ["--source", "ONE", "--target", "TWO"]
     assert standby.main(["copy", *where, "--first"]) == 0
     assert standby.main(["compare", *where]) == 0
+    capsys.readouterr()
     assert standby.main(["status", *where]) == 0
+    lines = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert lines[1]["target"] == "standby"
+    assert lines[1]["at"].endswith("UTC")
     add(pair[0], "alpha")
     assert standby.main(["compare", *where]) == 1
     assert standby.main(["switch", *where]) == 0
@@ -641,3 +645,56 @@ def test_a_waiting_write_is_ended_although_the_answer_to_the_promotion_was_lost(
     writers[0].join(timeout=20)
     assert refused
     assert slugs(one) == set()
+
+
+def test_a_failed_switch_ends_sessions_that_would_stay_read_only(
+    pair: Pair, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    one, two = pair
+    standby.copy(one, two, first=True)
+    pooled = []
+
+    def broken(*_: object) -> dict[str, int]:
+        pooled.append(one.connect("platform_api", autocommit=True))
+        raise StandbyError("no")
+
+    monkeypatch.setattr(standby, "copy_rows", broken)
+    with pytest.raises(StandbyError, match="no"):
+        standby.switch(one, two)
+    with pytest.raises(psycopg.OperationalError):
+        pooled[0].execute("SELECT 1")
+    add(one, "still-works")
+
+
+def test_a_reader_on_the_standby_cannot_hold_up_a_switch(
+    pair: Pair, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    one, two = pair
+    standby.copy(one, two, first=True)
+    real = standby._same_schema
+
+    def hurried(src, dst) -> None:
+        dst.execute("SET LOCAL lock_timeout = '300ms'")
+        real(src, dst)
+
+    monkeypatch.setattr(standby, "_same_schema", hurried)
+    with two.connect("admin") as reader:
+        reader.execute("SELECT count(*) FROM tasks.tasks")
+        with pytest.raises(psycopg.errors.LockNotAvailable):
+            standby.switch(one, two)
+    add(one, "still-works")
+
+
+def test_provision_keeps_the_passwords_of_an_unfinished_run(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(standby, "provision_server", lambda *_: 1 / 0)
+    monkeypatch.setenv("MADE_UP", "made-up")
+    left = tmp_path / "urls.json.new"
+    left.write_text("in use")
+    command = ["provision", "--host", "db.test", "--admin-env", "MADE_UP"]
+    assert standby.main([*command, "--out", str(tmp_path / "urls.json")]) == 1
+    assert left.read_text() == "in use"
+    left.unlink()
+    monkeypatch.setattr(standby, "migration_files", list)
+    assert standby.main([*command, "--out", str(tmp_path / "urls.json")]) == 1

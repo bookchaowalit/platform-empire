@@ -51,6 +51,7 @@ from empire_platform.devdb import (
     AnyCluster,
     HostedCluster,
     migrate,
+    migration_files,
     write_private_file,
 )
 from empire_platform.neon import (
@@ -188,6 +189,16 @@ def read_role(conn: psycopg.Connection[Any]) -> tuple[str, int]:
     return (row[0], row[1]) if row else ("unmarked", 0)
 
 
+def last_change(conn: psycopg.Connection[Any]) -> str | None:
+    """On a standby the time its last whole copy was kept; on a primary the time it took over."""
+    if read_role(conn)[0] == "unmarked":
+        return None
+    row = conn.execute(
+        "SELECT to_char(changed_at, 'YYYY-MM-DD HH24:MI:SS') || ' UTC' FROM public.database_role"
+    ).fetchone()
+    return row[0] if row else None
+
+
 def write_role(conn: psycopg.Connection[Any], role: str, epoch: int) -> None:
     """Mark the database, and make every new session of a standby read-only."""
     conn.execute(
@@ -305,6 +316,8 @@ def copy_rows(
     source.execute(
         "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY",
     )
+    # Somebody reading the standby may not hold up a switch: give up and roll back instead.
+    target.execute("SET LOCAL lock_timeout = '15s'")
     ours = tables(source)
     _same_schema(source, target)
 
@@ -633,12 +646,13 @@ def switch(
         for conn in (dst, src):
             if conn is not None:
                 conn.close()
-        promoted: bool | None = None
+        promoted = False
         try:
             promoted = begun and _settle(source, target, old_epoch, epoch)
         finally:
-            # While the fence still stands: what waits behind it must not write once it falls.
-            if promoted is not False:
+            # While the fence still stands: what waits behind it must not write once it falls. When the
+            # source leads again this ends the sessions that began while it was read-only and would stay so.
+            if begun:
                 _end_late_sessions(source)
         if not promoted:
             raise
@@ -816,6 +830,15 @@ def main(argv: list[str] | None = None) -> int:
             if args.out.is_dir():
                 raise StandbyError("--out is a folder")
             waiting = args.out.with_name(args.out.name + ".new")
+            if waiting.exists() and waiting.stat().st_size:
+                raise StandbyError(
+                    f"{waiting} is left from a run that did not finish and may hold the passwords in use;"
+                    " store or move it first"
+                )
+            if not BOOTSTRAP.is_file() or not migration_files():
+                raise StandbyError(
+                    "the SQL files are not here: run this from a checkout, not from an installed package"
+                )
             write_private_file(waiting, "")
 
             def save(urls: dict[str, str]) -> None:
@@ -859,7 +882,8 @@ def main(argv: list[str] | None = None) -> int:
                 try:
                     with connect(cluster) as conn:
                         role, epoch = read_role(conn)
-                    print(json.dumps({name: role, "epoch": epoch}))
+                        at = last_change(conn)
+                    print(json.dumps({name: role, "epoch": epoch, "at": at}))
                 except psycopg.OperationalError:
                     print(json.dumps({name: "does not answer"}))
         else:
