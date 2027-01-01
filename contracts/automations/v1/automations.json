@@ -483,7 +483,7 @@
       "writers": [
         "bookchaowalit/platform-webhooks-worker:src/line-hq.ts"
       ],
-      "does": "the owner's private LINE bot (Cloudflare Worker solo-empire-hooks, route /line/hq): lists blocked and running tasks and creates a task or an idea the owner types; no status change, archive, approval or other cell",
+      "does": "the owner's private LINE bot (Cloudflare Worker solo-empire-hooks, route /line/hq): lists blocked and running tasks and creates a task or an idea the owner types. The bot only creates, but tasks.task:write, the narrowest scope that can create, also allows general edits of tasks, status included; no archive, approval or other cell",
       "scopes": [
         "tasks.task:read",
         "tasks.task:write"
