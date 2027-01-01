@@ -16,16 +16,18 @@ concurrency:
 
 jobs:
   platform:
-    uses: bookchaowalit/platform-ci-workflows/.github/workflows/ci-python.yml@87dc5e1c7e0416886a6371d5a101bb2ccba38edd # v1.1.1
+    uses: bookchaowalit/platform-ci-workflows/.github/workflows/ci-python.yml@5a8b543d5ea8ae6285fcaba8f557b1532003154a # v1.9.1
     with:
       python-version: "3.12" # matches the python:3.12-slim image; tests use the embedded pgserver PostgreSQL
       # Ratchet: measured 86.86% on 2026-10-22 (threshold = measured - 2); raise it as tests grow.
       coverage-threshold: "84"
+      # Four tests are skipped today; one more fails the run. Lower it when one runs again.
+      max-skipped: "4"
 
   security:
-    uses: bookchaowalit/platform-ci-workflows/.github/workflows/security.yml@493a7f5c322219e61245cf17f1fa34de2c35a22b # v1.6.6
+    uses: bookchaowalit/platform-ci-workflows/.github/workflows/security.yml@5a8b543d5ea8ae6285fcaba8f557b1532003154a # v1.9.1
 
   image:
     # Builds the Dockerfile and scans the image with Trivy (packages inside the image, which the
     # Trivy fs scan cannot see). Blocking: a fixable HIGH/CRITICAL finding fails CI (and so Railway's Wait for CI).
-    uses: bookchaowalit/platform-ci-workflows/.github/workflows/image-scan.yml@b9957cccb3cc202e9e1a08df01924b8270d796df # v1.6.3
+    uses: bookchaowalit/platform-ci-workflows/.github/workflows/image-scan.yml@5a8b543d5ea8ae6285fcaba8f557b1532003154a # v1.9.1
