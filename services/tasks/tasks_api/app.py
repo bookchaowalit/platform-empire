@@ -615,21 +615,30 @@ def row_hash(row: dict[str, Any] | None) -> str | None:
     ).hexdigest()
 
 
-_GZIP_REFUSED = re.compile(
-    r"(?:^|,)\s*gzip\s*;\s*q\s*=\s*0(?:\.0*)?\s*(?:,|$)", re.IGNORECASE
-)
+_REFUSED = re.compile(r"\s*q\s*=\s*0(?:\.0*)?\s*", re.IGNORECASE)
+
+
+def takes_gzip(accept_encoding: str) -> bool:
+    """True when the caller names gzip, or else `*`, and does not refuse it (`gzip;q=0`)."""
+    named = {
+        name.strip().lower(): not _REFUSED.fullmatch(weight)
+        for name, _, weight in (
+            item.partition(";") for item in accept_encoding.split(",")
+        )
+    }
+    return named.get("gzip", named.get("*", False))
 
 
 class CompressLongAnswers(GZipMiddleware):
-    """Starlette's gzip, which looks only for the word: a caller that refuses it (`gzip;q=0`) gets a plain answer."""
+    """Starlette's gzip looks for the word in the first header line only: it is told plainly what the caller takes."""
 
     async def __call__(self, scope, receive, send):
-        if scope["type"] == "http" and _GZIP_REFUSED.search(
-            Headers(scope=scope).get("accept-encoding", "")
-        ):
-            await self.app(scope, receive, send)
-        else:
-            await super().__call__(scope, receive, send)
+        if scope["type"] == "http":
+            given = ",".join(Headers(scope=scope).getlist("accept-encoding"))
+            plain = b"gzip" if takes_gzip(given) else b"identity"
+            others = [h for h in scope["headers"] if h[0] != b"accept-encoding"]
+            scope = {**scope, "headers": [*others, (b"accept-encoding", plain)]}
+        await super().__call__(scope, receive, send)
 
 
 def create_app(

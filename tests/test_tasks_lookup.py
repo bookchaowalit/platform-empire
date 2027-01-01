@@ -269,8 +269,11 @@ def test_a_long_list_is_compressed_for_a_caller_that_takes_it(client, owner):
     assert "content-encoding" not in plain.headers
     assert int(zipped.headers["content-length"]) < len(plain.content) / 2
     assert zipped.json() == plain.json()
-    refused = client.get(
-        "/v1/tasks", headers={**owner, "Accept-Encoding": "gzip;q=0, identity;q=1"}
-    )
-    assert "content-encoding" not in refused.headers
-    assert refused.json() == plain.json()
+    for accept in ("gzip;q=0, identity;q=1", "example-gzip", "br"):
+        other = client.get("/v1/tasks", headers={**owner, "Accept-Encoding": accept})
+        assert "content-encoding" not in other.headers, accept
+        assert other.headers["vary"] == "Accept-Encoding"
+        assert other.json() == plain.json()
+    for accept in ("GZip, identity;q=0", "br, *"):
+        other = client.get("/v1/tasks", headers={**owner, "Accept-Encoding": accept})
+        assert other.headers["content-encoding"] == "gzip", accept
