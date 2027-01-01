@@ -229,6 +229,29 @@ def test_other_workspaces_and_agents_without_a_grant_read_nothing(apps, gworld, 
             asyncio.run(server.call_tool("tasks.get_many", {"numbers": [number]}))
 
 
+def test_a_number_only_reaches_the_callers_own_workspace(cluster, apps, gworld, gtoken):
+    """Numbers are counted per workspace, so the same one can exist in both."""
+    owner = server_for(apps, gtoken(gworld.owner, gworld.ws))
+    other = server_for(apps, gtoken(gworld.outsider, gworld.beta))
+    alpha = call(owner, "tasks.create", {"title": "Alpha only"})
+    number = alpha["number"]
+    with pytest.raises(ToolError, match="404: not_found"):
+        asyncio.run(other.call_tool("tasks.get", {"number": number}))
+    (hidden,) = call(other, "tasks.get_many", {"numbers": [number]})["items"]
+    assert (hidden["outcome"], hidden["task"]) == ("not_found", None)
+
+    ((beta_id,),) = superuser(
+        cluster,
+        "INSERT INTO tasks.tasks (workspace_id, legacy_id, title)"
+        " VALUES (%s, %s, 'Beta only') RETURNING id::text",
+        (gworld.beta, number),
+    )
+    for server, task_id in ((owner, alpha["id"]), (other, beta_id)):
+        assert call(server, "tasks.get", {"number": number})["id"] == task_id
+        (found,) = call(server, "tasks.get_many", {"numbers": [number]})["items"]
+        assert found["task"]["id"] == task_id
+
+
 @pytest.mark.parametrize("newest_first", [False, True])
 def test_list_walks_past_200_tasks(cluster, apps, gworld, gtoken, newest_first):
     server = server_for(apps, gtoken(gworld.owner, gworld.ws))

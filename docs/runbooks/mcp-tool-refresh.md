@@ -1,0 +1,59 @@
+# Refresh the MCP tools in a chat client
+
+Use this when `main` has a changed `empire-mcp` tool but a client (ChatGPT, OpenBot) still
+offers the old one. Example: the client demands `task_id` for `tasks.get`, refuses `number`,
+and has no `tasks.get_many`.
+
+A change to `services/mcp/empire_mcp/server.py` reaches the client in three steps, and each
+can be stale on its own:
+
+1. the clone the local `empire-mcp` runs from;
+2. the running `empire-mcp` process, which keeps the code it started with;
+3. the client's saved copy of the tool list, which it can check arguments against before it
+   sends a call. Restarting the server does not by itself change this copy.
+
+## Find the stale step
+
+| Look at | Stale when |
+|---|---|
+| `git log -1 -- services/mcp` in that clone | it is older than the same command on `main` |
+| start time of the `empire-mcp` process | it is before the clone was updated |
+| `tools/list` from the running server | `tasks.get` has no `number`, or `tasks.get_many` is missing |
+| the tool list shown in the client | it differs from `tools/list` |
+
+If the first three are right and only the client differs, refresh the client. An argument
+error raised by the client is not a permission problem: a refusal by the API reaches the
+client as `401: unauthorized` or `403: forbidden`. Do not change scopes, grants or tokens
+for it.
+
+## Refresh
+
+1. Update the clone to `main`. If `empire-mcp` was installed as a copy instead of from the
+   source tree, install it again.
+2. Restart the tunnel so that a new `empire-mcp` process starts.
+3. The owner refreshes the connector in the client's settings. This needs the owner's login.
+4. Start a new chat for the check.
+
+## Check from the client
+
+Run these in the client itself; passing tests here do not show that its copy is new.
+
+| Call | Expected |
+|---|---|
+| `tasks.get` with the `number` of a known task | that task, with the UUID you expect |
+| `tasks.get` with its `task_id` | the same task |
+| `tasks.get_many` with that number and an unused one | `found`, then `not_found` |
+| `tasks.get` with an unused number | `404: not_found` |
+
+Do not widen a live identity to test isolation. Numbers are counted per workspace, so the
+same number can exist in two of them. `tests/test_mcp.py` checks on a throwaway database that
+a number only reaches the caller's own workspace:
+
+```bash
+.venv/bin/python -m pytest tests/test_mcp.py tests/test_tasks_lookup.py
+```
+
+## Roll back
+
+Put the clone back on the commit it ran before, restart the tunnel, and refresh the client
+again.
