@@ -46,6 +46,7 @@ from psycopg import sql
 from psycopg.rows import DictRow, dict_row, tuple_row
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.concurrency import run_in_threadpool
+from starlette.datastructures import Headers
 from starlette.middleware.gzip import GZipMiddleware
 
 from empire_platform._sentry import capture
@@ -614,6 +615,23 @@ def row_hash(row: dict[str, Any] | None) -> str | None:
     ).hexdigest()
 
 
+_GZIP_REFUSED = re.compile(
+    r"(?:^|,)\s*gzip\s*;\s*q\s*=\s*0(?:\.0*)?\s*(?:,|$)", re.IGNORECASE
+)
+
+
+class CompressLongAnswers(GZipMiddleware):
+    """Starlette's gzip, which looks only for the word: a caller that refuses it (`gzip;q=0`) gets a plain answer."""
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http" and _GZIP_REFUSED.search(
+            Headers(scope=scope).get("accept-encoding", "")
+        ):
+            await self.app(scope, receive, send)
+        else:
+            await super().__call__(scope, receive, send)
+
+
 def create_app(
     connect: Callable[[], psycopg.Connection[Any]],
     verifier: TokenVerifier,
@@ -622,7 +640,7 @@ def create_app(
 ) -> FastAPI:
     app = FastAPI(title="Tasks API", version="1.0.0", description=__doc__)
     # A whole task list is about 260 KB and is read thousands of times a day; sent bytes are billed.
-    app.add_middleware(GZipMiddleware, minimum_size=1024, compresslevel=5)
+    app.add_middleware(CompressLongAnswers, minimum_size=1024, compresslevel=5)
 
     @app.middleware("http")
     async def correlate(request: HttpRequest, call_next):
