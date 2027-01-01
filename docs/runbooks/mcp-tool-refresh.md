@@ -23,7 +23,7 @@ can be stale on its own:
 |---|---|
 | `git log -1 -- services/mcp` in that clone | it is older than the same command on `main` |
 | start time of the `empire-mcp` process | it is before the clone was updated |
-| `tools/list` from the running server | `tasks.get` has no `number`, or `tasks.get_many` is missing |
+| `tools/list` from the running server | a tool name, description or argument differs from `services/mcp/empire_mcp/server.py` on `main`; check the tool that changed (in the example: `tasks.get` has no `number`, or `tasks.get_many` is missing) |
 | the tool list shown in the client | it differs from `tools/list` |
 
 If the first three are right and only the client differs, refresh the client.
@@ -40,9 +40,12 @@ do not change scopes, grants or tokens for it. An answer from the API starts wit
 
 1. Update the clone to `main`. If `empire-mcp` was installed as a copy instead of from the
    source tree, install it again.
-2. Restart the tunnel so that a new `empire-mcp` process starts.
-3. The owner refreshes the connector in the client's settings. This needs the owner's login.
-4. Start a new chat for the check.
+2. Restart `empire-mcp`, or the bridge that launches it. Restarting a tunnel that only
+   forwards traffic leaves the old process running.
+3. Before touching the client, check that the process start time is new and that `tools/list`
+   matches the code in the clone.
+4. The owner refreshes the connector in the client's settings. This needs the owner's login.
+5. Start a new chat for the check.
 
 ## Check from the client
 
@@ -68,4 +71,4 @@ a number only reaches the caller's own workspace:
 1. Put the clone back on the commit it ran before.
 2. If `empire-mcp` was installed as a copy, install it again from that commit; otherwise the
    newer code keeps running.
-3. Restart the tunnel, then refresh the client again.
+3. Do steps 2 to 5 of "Refresh" again; `tools/list` must now match the earlier commit.
