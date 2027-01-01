@@ -66,6 +66,24 @@ a number only reaches the caller's own workspace:
 .venv/bin/python -m pytest tests/test_mcp.py tests/test_tasks_lookup.py
 ```
 
+## Check from OpenBot
+
+A passing check in ChatGPT says nothing about OpenBot. The `empire-read` connection that every
+bot has is a read-only relay to the Cloudflare Worker tool hub, not to the local `empire-mcp`,
+so "Refresh" above does not change it. Chief of Staff also has the `empire` connection; see in
+OpenBot, Apps, which server it points to, and check it on its own.
+
+For each connection, in a new OpenBot chat:
+
+1. If the bot has `list_cells`, `describe_cell` and `call_cell`, ask it to call `describe_cell`
+   for `tasks`, then read a known task by its `number` only, through `call_cell`. It must
+   return the UUID you expect. If the cell offers no read by number, the fix belongs in
+   `bookchaowalit/platform-mcp-remote-worker`.
+2. If the bot has `tasks.get` instead, run the calls in "Check from the client".
+
+Record for each client (ChatGPT, and each OpenBot connection) the date, the call and the
+answer on the task that asked for the change. A client with no record has not been verified.
+
 ## Roll back
 
 1. Put the clone back on the commit it ran before.
