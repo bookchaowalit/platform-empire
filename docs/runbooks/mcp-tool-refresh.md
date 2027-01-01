@@ -1,8 +1,13 @@
 # Refresh the MCP tools in a chat client
 
-Use this when `main` has a changed `empire-mcp` tool but a client (ChatGPT, OpenBot) still
-offers the old one. Example: the client demands `task_id` for `tasks.get`, refuses `number`,
-and has no `tasks.get_many`.
+Use this when `main` has a changed `empire-mcp` tool but a client that reaches the local
+`empire-mcp` through a tunnel still offers the old one. Example: the client demands `task_id`
+for `tasks.get`, refuses `number`, and has no `tasks.get_many`.
+
+First check which server the client uses. If it offers `list_cells`, `describe_cell` and
+`call_cell`, it is connected to the Cloudflare Worker tool hub, and the steps below do not
+change its tools: use the documentation of `bookchaowalit/platform-mcp-remote-worker`
+(see [remote-mcp.md](remote-mcp.md)).
 
 A change to `services/mcp/empire_mcp/server.py` reaches the client in three steps, and each
 can be stale on its own:
@@ -21,10 +26,15 @@ can be stale on its own:
 | `tools/list` from the running server | `tasks.get` has no `number`, or `tasks.get_many` is missing |
 | the tool list shown in the client | it differs from `tools/list` |
 
-If the first three are right and only the client differs, refresh the client. An argument
-error raised by the client is not a permission problem: a refusal by the API reaches the
-client as `401: unauthorized` or `403: forbidden`. Do not change scopes, grants or tokens
-for it.
+If the first three are right and only the client differs, refresh the client.
+
+An argument error raised by the client before it sends the call is not a permission problem;
+do not change scopes, grants or tokens for it. An answer from the API starts with a status:
+
+- `401: unauthorized`: the token was not accepted.
+- `403: forbidden`: the caller may not do this.
+- `404: not_found`: the task does not exist, or the caller may not read it. `tasks.get` does
+  not say which, so that it does not reveal tasks in other workspaces.
 
 ## Refresh
 
@@ -55,5 +65,7 @@ a number only reaches the caller's own workspace:
 
 ## Roll back
 
-Put the clone back on the commit it ran before, restart the tunnel, and refresh the client
-again.
+1. Put the clone back on the commit it ran before.
+2. If `empire-mcp` was installed as a copy, install it again from that commit; otherwise the
+   newer code keeps running.
+3. Restart the tunnel, then refresh the client again.
