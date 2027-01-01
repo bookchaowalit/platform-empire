@@ -180,6 +180,7 @@ ledger rows `cash_reconciled`. It runs daily as the `stripe-reconciler` automati
 | `services/graph/` | graph schema (nodes, aliases, edges, relation types, consents, inbox), event consumer, and the read API |
 | `services/mcp/empire_mcp/` | MCP tools `tasks.*`, `catalog.*` (read only) and `graph.*` that call the APIs with the caller's token and reject unknown arguments; `hosted.py` serves them over Streamable HTTP behind Clerk OAuth with a subject allowlist (`docs/runbooks/remote-mcp.md`) |
 | `docs/runbooks/recovery.md`, `tests/test_recovery_rehearsal.py` | isolated PostgreSQL recovery, synthetic dump/restore acceptance and hosted recovery gates |
+| `docs/runbooks/mcp-tool-refresh.md` | a chat client still shows old `empire-mcp` tools: find the stale step, refresh it, check it, roll back |
 | `docs/runbooks/database-hours.md` | the free database is running out of compute hours: find what keeps it awake, bring the use down, what to do when it has stopped |
 | `docs/runbooks/database-standby.md` | a second database: keep a checked copy, switch to it and back |
 | `docs/runbooks/tasks-cutover-and-rollback.md` | historical SQLite cutover/retirement and runtime configuration guidance |
