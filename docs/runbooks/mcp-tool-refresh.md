@@ -73,13 +73,16 @@ bot has is a read-only relay to the Cloudflare Worker tool hub, not to the local
 so "Refresh" above does not change it. Chief of Staff also has the `empire` connection; see in
 OpenBot, Apps, which server it points to, and check it on its own.
 
-For each connection, in a new OpenBot chat:
+Check one connection at a time, in a new OpenBot chat. Chief of Staff can have both, so name
+the connection in the request and look at which connection each tool call used. A call that
+went through the other one, or where you cannot tell, is not a pass. The choice below depends
+on the tools of the connection under test, not on the bot's whole list.
 
-1. If the bot has `list_cells`, `describe_cell` and `call_cell`, ask it to call `describe_cell`
+1. If the connection has `list_cells`, `describe_cell` and `call_cell`, ask the bot to call `describe_cell`
    for `tasks`, then read a known task by its `number` only, through `call_cell`. It must
    return the UUID you expect. If the cell offers no read by number, the fix belongs in
    `bookchaowalit/platform-mcp-remote-worker`.
-2. If the bot has `tasks.get` instead, run the calls in "Check from the client".
+2. If the connection has `tasks.get` instead, run the calls in "Check from the client".
 
 Record for each client (ChatGPT, and each OpenBot connection) the date, the call and the
 answer on the task that asked for the change. A client with no record has not been verified.
