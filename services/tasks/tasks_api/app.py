@@ -46,6 +46,8 @@ from psycopg import sql
 from psycopg.rows import DictRow, dict_row, tuple_row
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.concurrency import run_in_threadpool
+from starlette.datastructures import Headers
+from starlette.middleware.gzip import GZipMiddleware
 
 from empire_platform._sentry import capture
 from empire_platform.token_exchange import MCP_ISSUER
@@ -613,6 +615,32 @@ def row_hash(row: dict[str, Any] | None) -> str | None:
     ).hexdigest()
 
 
+_REFUSED = re.compile(r"\s*q\s*=\s*0(?:\.0*)?\s*", re.IGNORECASE)
+
+
+def takes_gzip(accept_encoding: str) -> bool:
+    """True when the caller names gzip, or else `*`, and does not refuse it (`gzip;q=0`)."""
+    named = {
+        name.strip().lower(): not _REFUSED.fullmatch(weight)
+        for name, _, weight in (
+            item.partition(";") for item in accept_encoding.split(",")
+        )
+    }
+    return named.get("gzip", named.get("*", False))
+
+
+class CompressLongAnswers(GZipMiddleware):
+    """Starlette's gzip looks for the word in the first header line only: it is told plainly what the caller takes."""
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http":
+            given = ",".join(Headers(scope=scope).getlist("accept-encoding"))
+            plain = b"gzip" if takes_gzip(given) else b"identity"
+            others = [h for h in scope["headers"] if h[0] != b"accept-encoding"]
+            scope = {**scope, "headers": [*others, (b"accept-encoding", plain)]}
+        await super().__call__(scope, receive, send)
+
+
 def create_app(
     connect: Callable[[], psycopg.Connection[Any]],
     verifier: TokenVerifier,
@@ -620,6 +648,8 @@ def create_app(
     readiness_connect: Callable[[], psycopg.Connection[Any]] | None = None,
 ) -> FastAPI:
     app = FastAPI(title="Tasks API", version="1.0.0", description=__doc__)
+    # A whole task list is about 260 KB and is read thousands of times a day; sent bytes are billed.
+    app.add_middleware(CompressLongAnswers, minimum_size=1024, compresslevel=5)
 
     @app.middleware("http")
     async def correlate(request: HttpRequest, call_next):
