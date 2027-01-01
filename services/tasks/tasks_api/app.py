@@ -46,6 +46,7 @@ from psycopg import sql
 from psycopg.rows import DictRow, dict_row, tuple_row
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.concurrency import run_in_threadpool
+from starlette.middleware.gzip import GZipMiddleware
 
 from empire_platform._sentry import capture
 from empire_platform.token_exchange import MCP_ISSUER
@@ -620,6 +621,8 @@ def create_app(
     readiness_connect: Callable[[], psycopg.Connection[Any]] | None = None,
 ) -> FastAPI:
     app = FastAPI(title="Tasks API", version="1.0.0", description=__doc__)
+    # A whole task list is about 260 KB and is read thousands of times a day; sent bytes are billed.
+    app.add_middleware(GZipMiddleware, minimum_size=1024, compresslevel=5)
 
     @app.middleware("http")
     async def correlate(request: HttpRequest, call_next):
