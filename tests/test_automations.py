@@ -340,6 +340,13 @@ def test_claude_task_reader_only_reads_tasks():
     assert "extra_audiences" not in reader
 
 
+def test_line_hq_gets_the_narrowest_scopes_that_can_create_tasks():
+    # The LINE bot is reachable from the internet: its token reaches tasks only, and never archive or approve.
+    bot = next(a for a in REGISTRY["automations"] if a["id"] == "line-hq")
+    assert bot["scopes"] == ["tasks.task:read", "tasks.task:write"]
+    assert "extra_audiences" not in bot
+
+
 def test_deploy_verifier_only_reads():
     verifier = next(a for a in REGISTRY["automations"] if a["id"] == "deploy-verifier")
     assert verifier["scopes"]
